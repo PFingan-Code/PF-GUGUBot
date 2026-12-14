@@ -101,8 +101,9 @@ class WebSocketClient:
         reconnect : int, optional
             Reconnect interval in seconds, default ``5``.
         reconnect_attempts : int, optional
-            Maximum number of retries after the initial connection. ``0``
-            means unlimited retries.
+            Maximum number of consecutive retries after failed handshakes.
+            The counter resets after every successful handshake, so this is
+            not a lifetime limit. ``0`` means unlimited retries.
         ping_interval : int, optional
             Ping interval in seconds, default ``20``.
         ping_timeout : int, optional
@@ -175,7 +176,19 @@ class WebSocketClient:
             retries = 0
             while not self._stop_event.is_set():
                 connected_event.clear()
-                self.ws.run_forever(**run_kwargs)
+                try:
+                    # Always disable the library's own reconnection loop.
+                    # ``run_forever(reconnect=None)`` would fall back to the
+                    # process-wide ``websocket._app.RECONNECT`` value, which
+                    # other plugins may change; the outer loop owns retrying
+                    # so the configured attempt limit stays accurate.
+                    self.ws.run_forever(reconnect=0, **run_kwargs)
+                except Exception as e:
+                    self.logger.error(
+                        "WebSocket 连接循环异常退出: %s\n%s",
+                        e,
+                        traceback.format_exc(),
+                    )
                 if self._stop_event.is_set():
                     return
                 if connected_event.is_set():

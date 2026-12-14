@@ -3,7 +3,6 @@
 import asyncio
 import json
 import time
-import threading
 import traceback
 from typing import Any, Dict, Optional
 
@@ -37,7 +36,6 @@ class BridgeConnector(BasicConnector):
 
         self._connect_count = 0
         self._client_id = f"{source_name}_{int(time.time() * 1000)}"
-        self._is_reconnecting = False
 
         self.is_main_server = config.get_keys(
             ["connector", "minecraft_bridge", "is_main_server"], True
@@ -114,13 +112,18 @@ class BridgeConnector(BasicConnector):
             self.config,
             on_message=self._handle_client_message,
             on_open=self._on_client_open,
+            on_reconnect=self._on_client_reconnect,
             on_error=self._on_client_error,
             on_close=self._on_client_close,
             logger=self.logger,
         )
 
         self.ws_client.connect(
-            reconnect=0,
+            # Reuse WebSocketClient's retry loop as the single reconnection
+            # owner: it waits between attempts and exits promptly on
+            # disconnect(). Zero means unlimited retries.
+            reconnect=self.reconnect,
+            reconnect_attempts=0,
             ping_interval=self.ping_interval,
             ping_timeout=self.ping_timeout,
             use_ssl=self.use_ssl,
@@ -150,14 +153,20 @@ class BridgeConnector(BasicConnector):
         """Handle the client WebSocket connection being established."""
         self.logger.info(f"{self.log_prefix} 连接成功 ~")
 
+    def _on_client_reconnect(self, _: Any) -> None:
+        """Handle a successful reconnection to the bridge server."""
+        self.logger.info(f"{self.log_prefix} 重连成功 ~")
+
     def _on_client_error(self, _: Any, error: Exception) -> None:
         """Handle a client WebSocket connection error."""
+        if self.ws_client and getattr(self.ws_client, "is_stopping", False):
+            return
         self.logger.error(
             f"{self.log_prefix} 连接错误: {type(error).__name__} - {error}"
         )
 
     def _on_client_close(self, ws, _: int, reason: str) -> None:
-        """Handle the client WebSocket connection closing; schedule reconnect."""
+        """Handle the client WebSocket connection closing."""
 
         # Ignore stale close events from previous connections
         if self.ws_client and self.ws_client.ws and self.ws_client.ws != ws:
@@ -167,47 +176,7 @@ class BridgeConnector(BasicConnector):
 
         reason_text = f"({reason})" if reason else ""
         self.logger.info(f"{self.log_prefix} 连接已断开 {reason_text}")
-
-        # Schedule a persistent reconnect loop in a background thread.
-        # WebSocketClient's retry loop is disabled for this connector to avoid
-        # competing reconnect strategies and duplicate bridge clients.
-        if self.reconnect > 0 and self.enable and not self._is_reconnecting:
-            self._is_reconnecting = True
-            self.logger.info(f"{self.log_prefix} 将在 {self.reconnect} 秒后重连...")
-
-            def delayed_reconnect():
-                attempt = 0
-
-                try:
-                    while self.enable:
-                        attempt += 1
-                        time.sleep(self.reconnect)
-
-                        if not self.enable or (
-                            self.ws_client and self.ws_client.is_connected()
-                        ):
-                            return
-
-                        if attempt > 1:
-                            self.logger.info(
-                                f"{self.log_prefix} 尝试重连 (第 {attempt} 次)..."
-                            )
-                        else:
-                            self.logger.info(f"{self.log_prefix} 开始重连...")
-
-                        try:
-                            self._connect_to_server()
-                            return
-                        except Exception as e:
-                            self.logger.error(f"{self.log_prefix} 重连失败: {e}")
-                finally:
-                    self._is_reconnecting = False
-
-            threading.Thread(
-                target=delayed_reconnect,
-                name=f"[GUGUBot]Reconnect_{self._client_id}",
-                daemon=True,
-            ).start()
+        # 重连的逻辑在WebSocketClient自己的重试循环里
 
     def _handle_server_message(self, client: Dict, _: Any, message: str) -> None:
         """Process a message received on the server side and relay it."""

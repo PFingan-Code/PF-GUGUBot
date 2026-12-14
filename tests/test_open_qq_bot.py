@@ -2788,14 +2788,34 @@ class TestBridgeClientReplacement(unittest.TestCase):
 
         with mock.patch.object(
             WebSocketFactory, "create_bridge_client", return_value=new_client
-        ):
+        ) as factory:
             bridge._connect_to_server()
 
         old_client.disconnect.assert_called_once_with(timeout=1)
         self.assertIs(bridge.ws_client, new_client)
         self.assertEqual(
-            new_client.connect.call_args.kwargs["reconnect"], 0
+            factory.call_args.kwargs["on_reconnect"], bridge._on_client_reconnect
         )
+        connect_kwargs = new_client.connect.call_args.kwargs
+        # 子服统一复用 WebSocketClient 的重试循环：按配置间隔无限重试。
+        self.assertEqual(connect_kwargs["reconnect"], bridge.reconnect)
+        self.assertEqual(connect_kwargs["reconnect_attempts"], 0)
+
+    def test_close_does_not_schedule_its_own_reconnect(self):
+        """断线回调只记录日志，重连完全交给 WebSocketClient。"""
+        bridge = BridgeConnector.__new__(BridgeConnector)
+        bridge.log_prefix = "[连接器Bridge]"
+        bridge.logger = FakeLogger()
+        bridge.enable = True
+        bridge.reconnect = 5
+        ws = object()
+        bridge.ws_client = mock.Mock(is_stopping=False)
+        bridge.ws_client.ws = ws
+
+        with mock.patch.object(bridge, "_connect_to_server") as reconnect:
+            bridge._on_client_close(ws, 1006, "abnormal closure")
+
+        reconnect.assert_not_called()
 
 
 class TestReviewRegressions(unittest.TestCase):

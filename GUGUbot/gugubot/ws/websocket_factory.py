@@ -157,6 +157,7 @@ class WebSocketFactory:
             config: Any,
             on_message: Optional[Callable] = None,
             on_open: Optional[Callable] = None,
+            on_reconnect: Optional[Callable] = None,
             on_error: Optional[Callable] = None,
             on_close: Optional[Callable] = None,
             logger: Optional[logging.Logger] = None,
@@ -171,6 +172,8 @@ class WebSocketFactory:
             Message received callback.
         on_open : Optional[Callable]
             Connection opened callback.
+        on_reconnect : Optional[Callable]
+            Successful reconnection callback.
         on_error : Optional[Callable]
             Error handling callback.
         on_close : Optional[Callable]
@@ -205,6 +208,7 @@ class WebSocketFactory:
             token=token,
             on_message=on_message,
             on_open=on_open,
+            on_reconnect=on_reconnect,
             on_error=on_error,
             on_close=on_close,
             logger=logger,
