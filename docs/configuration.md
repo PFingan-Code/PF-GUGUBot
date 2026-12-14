@@ -579,6 +579,7 @@ system:
 system:
   vote:
     enable: false           # 是否启用投票系统
+    require_bound: true     # 是否要求投票者已绑定 QQ；false 时所有在线玩家均有资格
     keywords:               # 全局投票关键词
       yes:                  # 投赞成票（精确匹配）
         - "111"
@@ -615,6 +616,8 @@ system:
           - "坏了坏了"
           - "要不要关服"
 ```
+
+> `require_bound: false` 时，未绑定玩家以游戏名作为投票身份；关服投票不会再因为未绑定玩家叠加 `extra_countdown`（其他进行中的投票议程仍会触发）。
 
 使用方法见[功能详解 - 投票系统](features.md#投票系统)。
 

@@ -14,7 +14,7 @@ from mcdreforged.api.types import PluginServerInterface
 from gugubot.builder import MessageBuilder
 from gugubot.config import BotConfig
 from gugubot.logic.system.basic_system import BasicSystem
-from gugubot.utils.player_manager import PlayerManager
+from gugubot.utils.player_manager import Player, PlayerManager
 from gugubot.utils.types import BroadcastInfo
 from gugubot.utils.vote_manager import (
     VoteManager,
@@ -1504,20 +1504,79 @@ class VoteSystem(BasicSystem):
         # 去重并保持顺序，防止用户把两个来源名配置成同一个值
         return tuple(dict.fromkeys((onebot_source, official_source)))
 
-    async def _get_eligible_voters(self) -> Set[str]:
-        """获取当前有投票资格的用户 QQ 号集合。
+    def _vote_requires_bound(self) -> bool:
+        """投票是否要求玩家已绑定 QQ 账号。
 
-        资格判定规则：玩家在线 **且** 已在 :class:`PlayerManager` 中绑定 QQ 账号。
+        Returns
+        -------
+        bool
+            ``system.vote.require_bound``，默认 ``True``。
+        """
+        return self.config.get_keys(["system", "vote", "require_bound"], True)
+
+    def _find_player(self, player_name: str) -> Optional[Player]:
+        """按名称查找玩家绑定记录，兼容大小写不一致的别名。"""
+        player = self.player_manager.get_player(str(player_name))
+        if player:
+            return player
+
+        target = str(player_name).casefold()
+        for candidate in self.player_manager.get_all_players():
+            names = [
+                candidate.name,
+                *(candidate.java_name or []),
+                *(candidate.bedrock_name or []),
+            ]
+            if any(str(name).casefold() == target for name in names if name):
+                self.debug_log(
+                    f"[VoteSystem Debug] 玩家 '{player_name}' 通过别名匹配到 '{candidate.name}'"
+                )
+                return candidate
+        return None
+
+    def _get_bound_account_ids(self, player: Optional[Player]) -> List[str]:
+        """获取玩家在所有 QQ 类平台键下的绑定账号（统一为字符串）。"""
+        if not player:
+            return []
+
+        account_ids = []
+        for qq_source in self._qq_platform_keys():
+            for account_id in (player.accounts or {}).get(qq_source, []) or []:
+                if account_id is None:
+                    continue
+                account_id = str(account_id).strip()
+                if account_id:
+                    account_ids.append(account_id)
+        return account_ids
+
+    async def _get_eligible_voters(self) -> Set[str]:
+        """获取当前有投票资格的用户身份集合。
+
+        资格判定规则：
+        - 默认要求玩家在线 **且** 已绑定 QQ 账号；
+        - ``system.vote.require_bound=false`` 时，在线玩家无需绑定，
+          未绑定玩家以游戏名作为投票身份。
 
         Returns
         -------
         Set[str]
-            有投票资格的 QQ 号集合；获取失败时返回空集合。
+            有投票资格的身份集合；获取失败时返回空集合。
         """
-        eligible = set()
+        return self._collect_voter_identities()[0]
+
+    def _collect_voter_identities(self) -> Tuple[Set[str], int]:
+        """收集投票资格集合，并统计在线但未绑定的玩家数量。
+
+        Returns
+        -------
+        Tuple[Set[str], int]
+            资格身份集合；在线但没有 QQ 绑定的玩家数量。
+        """
+        eligible: Set[str] = set()
+        unbound_count = 0
+        require_bound = self._vote_requires_bound()
 
         try:
-
             # 获取在线玩家列表
             online_players = self._get_online_players()
             self.debug_log(f"[VoteSystem Debug] 在线玩家列表: {online_players}")
@@ -1526,54 +1585,58 @@ class VoteSystem(BasicSystem):
             # 收集QQ类平台键（OneBot 与官方连接器），任一键下有绑定即有资格
             qq_sources = self._qq_platform_keys()
             self.debug_log(f"[VoteSystem Debug] QQ 平台键: {list(qq_sources)}")
+            self.debug_log(
+                f"[VoteSystem Debug] 是否要求绑定账号: {require_bound}"
+            )
 
-            # 获取每个玩家的绑定QQ
             for player_name in online_players:
                 self.debug_log(
                     f"[VoteSystem Debug] 正在查询玩家 '{player_name}' 的绑定信息..."
                 )
 
-                # 通过PlayerManager获取玩家对象
-                player = self.player_manager.get_player(player_name)
-
+                player = self._find_player(player_name)
                 if not player:
+                    # 单个未绑定/未记录的玩家不能清空整份资格名单
+                    unbound_count += 1
+                    if not require_bound:
+                        eligible.add(str(player_name))
                     self.debug_log(
                         f"[VoteSystem Debug] 在PlayerManager中找不到玩家 '{player_name}'"
                     )
-                    self.debug_log(
-                        f"[VoteSystem Debug] 找不到玩家 {player_name} 的绑定信息"
-                    )
-                    return set()  # 无法获取玩家信息，返回空集合
+                    continue
 
                 self.debug_log(f"[VoteSystem Debug] 找到玩家对象: {player.name}")
-                # 获取该玩家在所有QQ类平台键下绑定的账号
-                qq_ids = []
-                for qq_source in qq_sources:
-                    qq_ids.extend(player.accounts.get(qq_source, []))
+
+                qq_ids = self._get_bound_account_ids(player)
                 self.debug_log(
                     f"[VoteSystem Debug] 玩家 '{player_name}' 绑定账号数: {len(qq_ids)}"
                 )
 
                 if qq_ids:
-                    eligible.update([qq_id for qq_id in qq_ids])
+                    eligible.update(qq_ids)
                     self.debug_log(
                         f"[VoteSystem Debug] {player_name} 已绑定，有投票资格"
                     )
                 else:
+                    unbound_count += 1
+                    if not require_bound:
+                        # 不要求绑定时，未绑定玩家用游戏名投票
+                        eligible.add(str(player_name))
                     self.debug_log(
-                        f"[VoteSystem Debug] 玩家 '{player_name}' 没有绑定QQ"
-                    )
-                    self.debug_log(
-                        f"[VoteSystem Debug] {player_name} 未绑定QQ，无投票资格"
+                        f"[VoteSystem Debug] {player_name} 未绑定QQ，"
+                        f"{'已按游戏名加入资格' if not require_bound else '无投票资格'}"
                     )
 
-            self.debug_log(f"[VoteSystem Debug] 有投票资格的人数: {len(eligible)}")
+            self.debug_log(
+                f"[VoteSystem Debug] 有投票资格的人数: {len(eligible)}, "
+                f"未绑定在线玩家数: {unbound_count}"
+            )
 
         except Exception as e:
             self.logger.error(f"[VoteSystem] 获取投票资格用户失败: {e}")
             self.logger.error(f"[VoteSystem Debug] 异常堆栈:\n{traceback.format_exc()}")
 
-        return eligible
+        return eligible, unbound_count
 
     async def _get_voter_ids(self, sender_name: str) -> List[str]:
         """获取投票者的QQ号列表（从MC玩家名查询）
@@ -1590,26 +1653,21 @@ class VoteSystem(BasicSystem):
         List[str]
             QQ号列表
         """
-        # 收集QQ类平台键（OneBot 在前、官方连接器在后）
-        qq_sources = self._qq_platform_keys()
-
         # 从PlayerManager查询（使用sender_name作为玩家名）
         # 投票进行中新增的绑定不应影响当前投票的资格名单。
-        player = self.player_manager.get_player(sender_name)
+        player = self._find_player(sender_name)
 
         if player:
-            qq_ids = []
-            for qq_source in qq_sources:
-                qq_ids.extend(player.accounts.get(qq_source, []))
+            qq_ids = self._get_bound_account_ids(player)
             self.debug_log(
                 f"[VoteSystem Debug] 玩家 '{sender_name}' 绑定账号数: {len(qq_ids)}"
             )
-            return [str(qq_id) for qq_id in qq_ids] if qq_ids else []
-        else:
-            self.debug_log(
-                f"[VoteSystem Debug] 在PlayerManager中找不到玩家 '{sender_name}'"
-            )
-            return []
+            return qq_ids
+
+        self.debug_log(
+            f"[VoteSystem Debug] 在PlayerManager中找不到玩家 '{sender_name}'"
+        )
+        return []
 
     async def _get_voter_id_from_broadcast(
         self, broadcast_info: BroadcastInfo
@@ -1658,9 +1716,14 @@ class VoteSystem(BasicSystem):
             voter_id = voter_ids[0]  # 使用第一个绑定的QQ号
             self.debug_log(f"[VoteSystem Debug] ✓ 查询到玩家 '{sender_id}' 的绑定账号")
             return voter_id
-        else:
-            self.debug_log(f"[VoteSystem Debug] ✗ 无法获取玩家 {sender_id} 的绑定账号")
-            return None
+        if not self._vote_requires_bound():
+            # 不要求绑定时，MC 玩家直接用游戏名作为投票身份
+            self.debug_log(
+                f"[VoteSystem Debug] 玩家 '{sender_id}' 未绑定，使用游戏名作为投票身份"
+            )
+            return sender_id
+        self.debug_log(f"[VoteSystem Debug] ✗ 无法获取玩家 {sender_id} 的绑定账号")
+        return None
 
     def _get_online_players(self) -> list:
         """获取在线玩家列表
@@ -1686,11 +1749,28 @@ class VoteSystem(BasicSystem):
                 return players
             else:
                 self.debug_log("[VoteSystem Debug] online_player_api 插件不存在")
+                if self.logger:
+                    self.logger.warning(
+                        "[VoteSystem] 未找到 online_player_api 插件，无法获取在线玩家，"
+                        "投票资格将为空；请安装 online_player_api 后重试"
+                    )
         except Exception as e:
             self.debug_log(f"[VoteSystem Debug] 使用 online_player_api 失败: {e}")
 
         self.debug_log("[VoteSystem Debug] 获取在线玩家列表失败，返回空列表")
         return []
+
+    def _should_add_extra_countdown(
+        self, unbound_online: int, pending_votes: int
+    ) -> bool:
+        """是否叠加关服额外倒计时。
+
+        关闭绑定校验（``require_bound=false``）后，未绑定玩家不再触发
+        额外倒计时；其他进行中的投票议程仍会触发。
+        """
+        return (
+            self._vote_requires_bound() and unbound_online > 0
+        ) or pending_votes > 1
 
     async def _shutdown_server_callback(self) -> None:
         """关服投票通过后的回调：倒计时结束后关闭服务器。
@@ -1699,6 +1779,7 @@ class VoteSystem(BasicSystem):
         -----
         - 当在线玩家中存在无投票资格者，或同时还有其他进行中的投票时，
           会在配置的基础倒计时之上叠加额外准备时间（``extra_countdown``）。
+        - ``system.vote.require_bound=false`` 时，未绑定玩家不触发额外倒计时。
         - 倒计时结束后调用 ``server.stop()`` 执行关闭。
         """
         try:
@@ -1709,14 +1790,13 @@ class VoteSystem(BasicSystem):
                 ["system", "vote", "shutdown", "extra_countdown"], 0
             )
 
-            if (
-                len(self._get_online_players()) - len(await self._get_eligible_voters())
-                > 0
-                or len(self.vote_manager.get_all_pending_votes()) - 1 > 0
-            ):
-                extra_countdown = extra_countdown_time
-            else:
-                extra_countdown = 0
+            _, unbound_online = self._collect_voter_identities()
+            pending_votes = len(self.vote_manager.get_all_pending_votes())
+            extra_countdown = (
+                extra_countdown_time
+                if self._should_add_extra_countdown(unbound_online, pending_votes)
+                else 0
+            )
 
             # 计算关服最终实际的倒计时时间
             countdown_total_time = (
@@ -1730,7 +1810,7 @@ class VoteSystem(BasicSystem):
                 countdown=countdown_total_time,
                 extra_countdown_info=(
                     self.get_tr("extra_countdown_info")
-                    if extra_countdown_time > 0
+                    if extra_countdown > 0
                     else ""
                 ),
             )

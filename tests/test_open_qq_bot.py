@@ -2716,6 +2716,165 @@ class TestVotePlatformKeys(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(system._qq_platform_keys(), ("QQ",))
 
 
+class TestVoteEligibility(unittest.TestCase):
+    """投票资格回归：未绑定玩家不清空名单、账号类型归一、require_bound 开关。"""
+
+    def setUp(self):
+        import tempfile
+
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+
+    def _build(self, players, online, require_bound=True):
+        fake_server = FakeServer()
+        fake_server.data_folder = self._tmpdir.name
+        config = FakeConfig({
+            "system": {"vote": {
+                "enable": False,
+                "require_bound": require_bound,
+            }},
+            "connector": {
+                "QQ": {"source_name": "QQ"},
+                "open-qq-bot": {"source_name": "OpenQQBot"},
+            },
+            "GUGUBot": {"show_message_in_console": False},
+        })
+        system = VoteSystem(fake_server, config)
+        system.logger = FakeLogger()
+        for player in players:
+            system.player_manager._players[player.name] = player
+        system._get_online_players = lambda: list(online)
+        return system
+
+    def test_unbound_online_player_does_not_clear_eligible(self):
+        """一个未绑定的在线玩家不能让所有已绑定玩家失去资格。"""
+        system = self._build(
+            [Player(name="Steve", java_name=["Steve"],
+                    accounts={"QQ": ["123456"]})],
+            online=["Steve", "Alex"],
+        )
+        eligible = asyncio.run(system._get_eligible_voters())
+        self.assertEqual(eligible, {"123456"})
+
+    def test_player_name_case_mismatch_is_matched(self):
+        """在线列表与绑定名大小写不一致时也能找到绑定记录。"""
+        system = self._build(
+            [Player(name="Steve", java_name=["Steve"],
+                    accounts={"QQ": ["123456"]})],
+            online=["steve"],
+        )
+        eligible = asyncio.run(system._get_eligible_voters())
+        self.assertEqual(eligible, {"123456"})
+
+    def test_int_account_id_matches_string_sender_id(self):
+        """绑定数据里的 int QQ 号要能和字符串 sender_id 匹配。"""
+        system = self._build(
+            [Player(name="Steve", java_name=["Steve"],
+                    accounts={"QQ": [123456]})],
+            online=["Steve"],
+        )
+        eligible = asyncio.run(system._get_eligible_voters())
+        self.assertEqual(eligible, {"123456"})
+
+        info = BroadcastInfo(
+            event_type="message", event_sub_type="group",
+            message=[{"type": "text", "data": {"text": "111"}}],
+            raw=None, server=FakeServer(), logger=FakeLogger(),
+            _source=Src("QQ"), source_id=GROUP_OID,
+            sender="Steve", sender_id="123456",
+        )
+        voter_id = asyncio.run(system._get_voter_id_from_broadcast(info))
+        self.assertEqual(voter_id, "123456")
+
+        vote = Vote(
+            vote_id="v1", vote_type="shutdown", initiator="Steve",
+            initiator_id="123456", eligible_voters=eligible,
+            required_percentage=1.0,
+        )
+        success, _, _ = vote.cast_vote(voter_id, True)
+        self.assertTrue(success)
+        self.assertEqual(vote.yes_votes, {"123456"})
+
+    def test_require_bound_false_includes_unbound_players(self):
+        """关闭绑定校验后，未绑定玩家以游戏名进入资格集合。"""
+        system = self._build(
+            [Player(name="Steve", java_name=["Steve"],
+                    accounts={"QQ": ["123456"]})],
+            online=["Steve", "Alex"],
+            require_bound=False,
+        )
+        eligible = asyncio.run(system._get_eligible_voters())
+        self.assertEqual(eligible, {"123456", "Alex"})
+
+    def test_unbound_mc_voter_uses_player_name_when_not_required(self):
+        """关闭绑定校验后，未绑定的 MC 玩家用游戏名投票。"""
+        system = self._build([], online=["Alex"], require_bound=False)
+        info = BroadcastInfo(
+            event_type="message", event_sub_type="group",
+            message=[{"type": "text", "data": {"text": "111"}}],
+            raw=None, server=FakeServer(), logger=FakeLogger(),
+            _source=Src("Minecraft"), source_id="mc",
+            sender="Alex", sender_id="Alex",
+        )
+        voter_id = asyncio.run(system._get_voter_id_from_broadcast(info))
+        self.assertEqual(voter_id, "Alex")
+
+    def test_unbound_mc_voter_rejected_when_required(self):
+        """仍要求绑定时，未绑定的 MC 玩家无法解析投票身份。"""
+        system = self._build([], online=["Alex"], require_bound=True)
+        info = BroadcastInfo(
+            event_type="message", event_sub_type="group",
+            message=[{"type": "text", "data": {"text": "111"}}],
+            raw=None, server=FakeServer(), logger=FakeLogger(),
+            _source=Src("Minecraft"), source_id="mc",
+            sender="Alex", sender_id="Alex",
+        )
+        voter_id = asyncio.run(system._get_voter_id_from_broadcast(info))
+        self.assertIsNone(voter_id)
+
+    def test_extra_countdown_skipped_when_binding_not_required(self):
+        """关闭绑定校验后，未绑定玩家不再触发额外倒计时。"""
+        system = self._build([], online=["Alex"], require_bound=False)
+        eligible, unbound = system._collect_voter_identities()
+        self.assertEqual(eligible, {"Alex"})
+        self.assertEqual(unbound, 1)
+        self.assertFalse(system._should_add_extra_countdown(unbound, 1))
+        # 其他投票议程仍然触发
+        self.assertTrue(system._should_add_extra_countdown(unbound, 2))
+
+    def test_extra_countdown_applies_to_unbound_when_required(self):
+        """仍要求绑定时，未绑定在线玩家会触发额外倒计时。"""
+        system = self._build([], online=["Alex"], require_bound=True)
+        _, unbound = system._collect_voter_identities()
+        self.assertEqual(unbound, 1)
+        self.assertTrue(system._should_add_extra_countdown(unbound, 1))
+
+    def test_shutdown_message_has_no_extra_countdown_when_not_required(self):
+        """关闭绑定校验时，关服倒计时与提示都不包含额外准备时间。"""
+        from unittest import mock
+
+        system = self._build([], online=["Alex"], require_bound=False)
+        system.config["system"]["vote"]["shutdown"] = {
+            "countdown": 0,
+            "extra_countdown": 30,
+        }
+        system.system_manager = mock.Mock(
+            server=system.server, style_manager=None
+        )
+        sent = []
+
+        async def fake_broadcast(msg):
+            sent.append(msg)
+
+        system._broadcast_to_all = fake_broadcast
+        system.server.stop = lambda: None
+
+        asyncio.run(system._shutdown_server_callback())
+
+        self.assertIn("countdown=0", sent[0])
+        self.assertNotIn("extra_countdown_info=（", sent[0])
+
+
 class TestQQConnectorEnableGuard(unittest.TestCase):
     """回归：OneBot QQ 连接器 enable=false 时不得发起连接（WinError 10061）。"""
 

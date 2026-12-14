@@ -254,6 +254,7 @@ system:
 
   vote:
     enable: false   # 是否启用投票系统
+    require_bound: true   # 投票是否要求已绑定QQ :: false 时所有在线玩家均有资格，未绑定者以游戏名投票
 
     # 全局投票配置
     keywords: # 全局投票关键词（适用于所有投票类型）
