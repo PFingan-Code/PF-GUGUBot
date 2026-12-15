@@ -17,6 +17,21 @@ from gugubot.utils.rcon_manager import RconManager
 from gugubot.utils.types import BroadcastInfo
 
 
+def _extract_query_player_names(players: Any) -> List[str]:
+    """读取 mcstatus Query 响应中的玩家名列表。
+
+    mcstatus 11.x 的字段是 ``players.names``，14.x 起改为 ``players.list``，
+    这里同时兼容两种结构。
+    """
+
+    names = None if getattr(players, "names", None) else getattr(players, "list", None)
+    if names is None:
+        raise AttributeError(
+            "mcstatus Query 响应中的 players 对象缺少 names/list 属性"
+        )
+    return list(names)
+
+
 class ListType(Enum):
     """列表类型枚举"""
 
@@ -283,7 +298,8 @@ class PlayerListSystem(BasicSystem):
             props = self._read_server_properties()
             host = props.get("server-ip") or "localhost"
             port = int(props.get("query.port") or props.get("server-port") or 25565)
-            return list(McStatusServer(host, port).query().players.names)
+            query = McStatusServer(host, port).query()
+            return _extract_query_player_names(query.players)
         except ImportError:
             self.logger.warning(
                 "mcstatus 未安装，无法使用 Query 协议，请运行: pip install mcstatus"
