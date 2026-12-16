@@ -20,11 +20,12 @@ from gugubot.utils.types import BroadcastInfo
 def _extract_query_player_names(players: Any) -> List[str]:
     """读取 mcstatus Query 响应中的玩家名列表。
 
-    mcstatus 11.x 的字段是 ``players.names``，14.x 起改为 ``players.list``，
-    这里同时兼容两种结构。
+    优先读取 ``players.list``，兼容仅提供 ``players.names`` 的旧版 mcstatus。
     """
 
-    names = None if getattr(players, "names", None) else getattr(players, "list", None)
+    names = getattr(players, "list", None)
+    if names is None:
+        names = getattr(players, "names", None)
     if names is None:
         raise AttributeError(
             "mcstatus Query 响应中的 players 对象缺少 names/list 属性"
