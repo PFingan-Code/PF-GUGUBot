@@ -64,6 +64,7 @@ connector:
       ca_certs: ""            # 证书路径
       sslopt: {}              # SSL 选项
       reconnect: 5            # 重连时间（秒）
+      max_reconnect_attempts: 5  # 连续失败的最大重试次数（不含首次连接，握手成功即清零；0 为无限）
       max_wait_time: 5        # 最大等待时间（秒）
       token: ""               # 令牌（强力推荐，跟QQ机器人设置的token一样即可）
     
@@ -107,6 +108,7 @@ connector:
 | `host` | WebSocket 服务器地址 | `127.0.0.1`（本地） |
 | `port` | WebSocket 端口 | `8777` |
 | `reconnect` | 断线后重连间隔 | `5` 秒 |
+| `max_reconnect_attempts` | 连续连接失败的最大重试次数（不含首次连接，握手成功即清零；`0` 为无限重试） | `5` |
 | `token` | 访问令牌 | 默认留空，但强烈推荐设置！（与QQ机器人设置一样） |
 
 #### 权限配置说明

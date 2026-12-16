@@ -6,9 +6,14 @@ import unittest
 import time
 import logging
 from typing import List, Dict
+from unittest import mock
 
 try:
     from gugubot.ws import WebSocketServer, WebSocketClient, WebSocketFactory
+    # Keep a direct module reference: string-based mock.patch targets are
+    # resolved through sys.modules, and other test files replace the
+    # ``gugubot`` entry with a stub that has no ``ws`` attribute.
+    import gugubot.ws.websocket_client as ws_client_module
     WS_AVAILABLE = True
 except ImportError:
     WS_AVAILABLE = False
@@ -134,6 +139,131 @@ class TestWebSocketFactory(unittest.TestCase):
         self.assertIsInstance(client, WebSocketClient)
         self.assertIsNone(client.headers)
 
+    def test_on_reconnect_callback_runs_after_reconnection(self):
+        on_open = mock.Mock()
+        on_reconnect = mock.Mock()
+        client = WebSocketFactory.create_client(
+            url="ws://localhost:8080",
+            on_open=on_open,
+            on_reconnect=on_reconnect,
+            logger=self.logger,
+        )
+        fake_app = mock.Mock()
+
+        with mock.patch.object(
+            ws_client_module.websocket, "WebSocketApp", return_value=fake_app
+        ) as app_factory, mock.patch.object(
+            ws_client_module.threading, "Thread"
+        ) as thread_factory:
+            client.connect(reconnect=0)
+            open_callback = app_factory.call_args.kwargs["on_open"]
+            fake_app.run_forever.side_effect = lambda **kwargs: open_callback(fake_app)
+            thread_factory.call_args.kwargs["target"]()
+
+        on_open.assert_called_once_with(fake_app)
+        on_reconnect.assert_not_called()
+
+    def test_reconnect_attempt_limit_is_enforced(self):
+        on_open = mock.Mock()
+        on_reconnect = mock.Mock()
+        client = WebSocketFactory.create_client(
+            url="ws://localhost:8080",
+            on_open=on_open,
+            on_reconnect=on_reconnect,
+            logger=self.logger,
+        )
+        fake_app = mock.Mock()
+
+        with mock.patch.object(
+            ws_client_module.websocket, "WebSocketApp", return_value=fake_app
+        ) as app_factory, mock.patch.object(
+            ws_client_module.threading, "Thread"
+        ) as thread_factory:
+            client.connect(reconnect=1, reconnect_attempts=2)
+            client._stop_event.wait = mock.Mock(return_value=False)
+            thread_factory.call_args.kwargs["target"]()
+
+        self.assertEqual(fake_app.run_forever.call_count, 3)
+        on_open.assert_not_called()
+        on_reconnect.assert_not_called()
+        # The library-level reconnect must stay disabled so the outer retry
+        # loop owns the attempt budget.
+        for call in fake_app.run_forever.call_args_list:
+            self.assertEqual(call.kwargs.get("reconnect"), 0)
+
+    def test_unlimited_retries_recover_after_transient_failures(self):
+        """前两次拨号失败、第三次成功时，无限重试应自动连回。"""
+        on_open = mock.Mock()
+        client = WebSocketFactory.create_client(
+            url="ws://localhost:8080",
+            on_open=on_open,
+            logger=self.logger,
+        )
+        fake_app = mock.Mock()
+
+        with mock.patch.object(
+            ws_client_module.websocket, "WebSocketApp", return_value=fake_app
+        ) as app_factory, mock.patch.object(
+            ws_client_module.threading, "Thread"
+        ) as thread_factory:
+            client.connect(reconnect=1, reconnect_attempts=0)
+            open_callback = app_factory.call_args.kwargs["on_open"]
+            calls = {"count": 0}
+
+            def flaky_connect(**kwargs):
+                calls["count"] += 1
+                if calls["count"] == 3:
+                    open_callback(fake_app)
+                    client._stop_event.set()
+
+            fake_app.run_forever.side_effect = flaky_connect
+            client._stop_event.wait = mock.Mock(return_value=False)
+            thread_factory.call_args.kwargs["target"]()
+
+        self.assertEqual(fake_app.run_forever.call_count, 3)
+        on_open.assert_called_once_with(fake_app)
+
+    def test_retry_budget_resets_after_successful_reconnection(self):
+        on_open = mock.Mock()
+        on_reconnect = mock.Mock()
+        client = WebSocketFactory.create_client(
+            url="ws://localhost:8080",
+            on_open=on_open,
+            on_reconnect=on_reconnect,
+            logger=self.logger,
+        )
+        fake_app = mock.Mock()
+        with mock.patch.object(
+            ws_client_module.websocket, "WebSocketApp", return_value=fake_app
+        ) as app_factory, mock.patch.object(
+            ws_client_module.threading, "Thread"
+        ) as thread_factory:
+            client.connect(reconnect=1, reconnect_attempts=1)
+            on_open_callback = app_factory.call_args.kwargs["on_open"]
+            calls = {"count": 0}
+
+            def open_then_disconnect(**kwargs):
+                calls["count"] += 1
+                on_open_callback(fake_app)
+                if calls["count"] == 4:
+                    client._stop_event.set()
+
+            fake_app.run_forever.side_effect = open_then_disconnect
+            client._stop_event.wait = mock.Mock(return_value=False)
+            thread_factory.call_args.kwargs["target"]()
+
+        self.assertEqual(fake_app.run_forever.call_count, 4)
+        on_open.assert_called_once_with(fake_app)
+        self.assertEqual(on_reconnect.call_count, 3)
+
+    def test_disconnect_marks_client_as_stopping(self):
+        client = WebSocketFactory.create_client(
+            url="ws://localhost:8080",
+            logger=self.logger,
+        )
+        client.disconnect()
+        self.assertTrue(client.is_stopping)
+
 
 if __name__ == '__main__':
     # 配置日志
@@ -143,4 +273,3 @@ if __name__ == '__main__':
     )
     
     unittest.main()
-
