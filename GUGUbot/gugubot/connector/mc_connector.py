@@ -25,7 +25,7 @@ class MCConnector(BasicConnector):
     def __init__(
         self,
         server: Any,
-        config: Optional[BotConfig] = None,
+        config: BotConfig,
         logger: Optional[logging.Logger] = None,
     ) -> None:
         """Initialize the Minecraft connector.
@@ -37,16 +37,16 @@ class MCConnector(BasicConnector):
         logger : logging.Logger, optional
             Logger instance.  Falls back to ``server.logger`` when omitted.
         """
-        source_name = config.get_keys(
-            ["connector", "minecraft", "source_name"], "Minecraft"
-        )
         super().__init__(
-            source=source_name,
+            source="minecraft",
             parser=MCParser,
             builder=McMessageBuilder,
             server=server,
             logger=logger or server.logger,
             config=config,
+        )
+        self.source = config.get_keys(
+            ["connector", self.config_key, "source_name"], "Minecraft"
         )
 
         connector_basic_name = self.server.tr("gugubot.connector.name")
@@ -58,7 +58,10 @@ class MCConnector(BasicConnector):
         Allow: self (local MC), QQ, and any locally-registered non-MC connector (Bridge, Test, …).
         Block: unregistered names (remote MC) or another locally-registered MCConnector.
         """
-        if not origin or origin in (self.source, qq_source):
+        official_source = self.config.get_keys(
+            ["connector", "open-qq-bot", "source_name"], "OpenQQBot"
+        )
+        if not origin or origin in (self.source, qq_source, official_source):
             return False
         registered = self.connector_manager.get_connector(origin)
         return registered is None or isinstance(registered, MCConnector)

@@ -12,8 +12,8 @@ connector:
   QQ: # QQ连接器
     source_name: "QQ" # QQ 显示名称
     enable: true # 是否启用
-    enable_receive: true # 是否接收转发 :: 其他 connector 的 echo 转发时不转发到此 connector
-    enable_send: true # 是否发送 :: 广播时是否向此 connector 发送（在 echo 等逻辑处即不投递）
+    enable_receive: true # 是否接收其他连接器自动转发的消息
+    enable_send: true # 是否自动转发本连接器的消息到其他平台
     connection:
       host: 127.0.0.1 # 主机地址
       port: 8777 # 端口
@@ -23,6 +23,8 @@ connector:
       ca_certs: "" # 证书路径
       sslopt: { } # SSL选项
       reconnect: 5 # 重连时间
+      ping_interval: 0 # 心跳间隔（秒），0 表示关闭
+      ping_timeout: 0 # 心跳超时（秒），启用时须小于间隔，0 表示不检测超时
       max_wait_time: 5 # 最大等待时间
       token: "" # QQ 令牌
     permissions:
@@ -43,7 +45,7 @@ connector:
       notice_forward_groups: # 通知专用转发群号 :: 服务器开关机、玩家进出、成就/死亡通知转发到这些群（留空则使用forward_group_ids）
         -
 
-      friend_is_admin: false       # 好友即是管理 :: 开放管理权限给机器人好友
+      friend_is_admin: false       # 允许非管理员私聊 :: 不授予管理权限
       custom_group_name: # 自定义游戏内显示群名 :: （可选）不设置默认转发[群名称]
         "726741344": 定制的显示群名         # 如无需自定义，无视这行
 
@@ -54,14 +56,14 @@ connector:
       - "{display_name} 的 {sender} : ": 1
 
     others:
-      forward_other_bot: false       # 转发官方机器人回复
+      forward_other_bot: false       # 保留配置，当前不区分其他机器人的回复
       change_group_card: true       # 是否修改群员群名片 :: 绑定ID时自动修改群名片为游戏名
 
   open-qq-bot: # QQ官方机器人连接器 :: 直连 QQ 开放平台 WebSocket 网关（与 OneBot 版 QQ 连接器并行使用）
     source_name: "OpenQQBot" # 显示名称
     enable: false # 是否启用 :: 需先在 QQ 开放平台创建机器人并填写 connection.app_id/app_secret
-    enable_receive: true # 是否接收转发 :: 其他 connector 的 echo 转发时不转发到此 connector
-    enable_send: true # 是否发送 :: 广播时是否向此 connector 发送
+    enable_receive: true # 是否接收其他连接器自动转发的消息
+    enable_send: true # 是否自动转发本连接器的消息到其他平台
     verbose: false # 排障日志 :: 记录每条入站消息内容、出站目标/被动或主动/发送结果与 HTTP 明细（默认关闭）
     connection:
       app_id: "" # 机器人 AppID（QQ 开放平台 q.qq.com）
@@ -90,8 +92,8 @@ connector:
   minecraft: # Minecraft连接器
     source_name: "Minecraft" # 服务器显示名称 :: 如果是主服务器，会显示这个名称
     enable: true # 是否启用
-    enable_receive: true # 是否接收转发 :: 其他 connector 的 echo 转发时不转发到此 connector
-    enable_send: true # 是否发送 :: 广播时是否向此 connector 发送（在 echo 等逻辑处即不投递）
+    enable_receive: true # 是否接收其他连接器自动转发的消息
+    enable_send: true # 是否自动转发本连接器的消息到其他平台
 
     mc_achievement: true     # 转发 MC 成就
     mc_death: true     # 转发 MC 死亡消息
@@ -128,8 +130,8 @@ connector:
   minecraft_bridge: # Minecraft桥接器
     source_name: "Main" # 桥接服务器显示名称 :: 如果不是主服务器，会显示这个名称
     enable: true # 是否启用
-    enable_receive: true # 是否接收转发 :: 其他 connector 的 echo 转发时不转发到此 connector
-    enable_send: true # 是否发送 :: 广播时是否向此 connector 发送（在 echo 等逻辑处即不投递）
+    enable_receive: true # 是否接收其他连接器自动转发的消息
+    enable_send: true # 是否自动转发本连接器的消息到其他平台
 
     is_main_server: true     # 是否为主服务器 :: 发送消息到其他服务器
     show_in_game: true     # 游戏内显示其他服务器消息 :: 关闭后来自其他服务器的消息不会在MC游戏内聊天中显示，但仍会转发到QQ等其他平台

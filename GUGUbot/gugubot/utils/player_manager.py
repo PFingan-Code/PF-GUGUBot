@@ -234,38 +234,27 @@ class PlayerManager(BasicConfig):
             admin_ids = permissions.get("admin_ids", [])
             admin_group_ids = permissions.get("admin_group_ids", [])
 
-            if source == config.get_keys(["connector", "QQ", "source_name"], "QQ"):
-                admin_group_member_ids = set()
-                for admin_group_id in admin_group_ids:
-                    if not admin_group_id:
-                        continue
-                    try:
-                        admin_group_members = await self.bound_system.system_manager.connector_manager.get_connector(
-                            "QQ"
-                        ).bot.get_group_member_list(
-                            group_id=int(admin_group_id)
-                        )
-
-                        if (
-                            admin_group_members
-                            and admin_group_members.get("status") == "ok"
-                        ):
-                            admin_group_member_ids.update(
-                                [
-                                    str(member.get("user_id", ""))
-                                    for member in admin_group_members.get("data", [])
-                                ]
-                            )
-                    except Exception as e:
-                        self.logger.error(
-                            f"获取管理群 {admin_group_id} 成员列表失败: {e}"
-                        )
-                        continue
-                admin_group_ids = list(admin_group_member_ids)
-
-            platform_accounts = player.accounts.get(source, [])
-            for account_id in platform_accounts:
-                if str(account_id) in [str(i) for i in admin_ids + admin_group_ids]:
-                    return True
+            platform = connector_config.get("source_name", source)
+            accounts = {str(i) for i in player.accounts.get(platform, []) if i}
+            if not accounts:
+                continue
+            if accounts.intersection(str(i) for i in admin_ids if i):
+                return True
+            if source != "QQ" or not any(admin_group_ids):
+                continue
+            connector = self.bound_system.system_manager.connector_manager.get_connector(platform)
+            if not connector or not connector.enable:
+                continue
+            for group_id in admin_group_ids:
+                if not group_id:
+                    continue
+                try:
+                    result = await connector.bot.get_group_member_list(group_id=int(group_id))
+                    if result and result.get("status") == "ok" and any(
+                        str(member.get("user_id")) in accounts for member in result.get("data") or []
+                    ):
+                        return True
+                except Exception as e:
+                    self.logger.error(f"获取管理群 {group_id} 成员列表失败: {e}")
 
         return False

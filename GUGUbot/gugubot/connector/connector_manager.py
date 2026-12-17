@@ -5,12 +5,11 @@ Provides registration, removal, and message broadcasting across connectors.
 
 import asyncio
 import logging
-import re
 import traceback
 from typing import Dict, List, Optional
 
 from gugubot.config import BotConfig
-from gugubot.connector.basic_connector import BasicConnector
+from gugubot.connector.basic_connector import BasicConnector, ConnectorSendError
 from gugubot.utils.types import ProcessedInfo
 
 
@@ -91,19 +90,22 @@ class ConnectorManager:
         ValueError
             If the connector is already registered.
         """
-        if connector in self.connectors:
+        if self.get_connector(connector.source) is not None:
             raise ValueError(f"连接器 {connector.source} 已经存在")
 
+        connector.connector_manager = self
+        connector.logger = self.logger
+        connector.config = self.config
+        self.connectors.append(connector)
         try:
-            connector.connector_manager = self
-            connector.logger = self.logger
-            connector.config = self.config
-
             await connector.connect()
-            self.connectors.append(connector)
-
-            self.logger.info(f"已添加并连接到连接器: {connector.source}")
+            self.logger.info(f"已注册连接器: {connector.source}")
         except Exception as e:
+            self.connectors.remove(connector)
+            try:
+                await connector.disconnect()
+            except Exception:
+                self.logger.exception(f"清理连接器 {connector.source} 失败")
             error_msg = str(e) + "\n" + traceback.format_exc()
             self.logger.error(f"连接到 {connector.source} 失败: {error_msg}")
             raise
@@ -151,11 +153,9 @@ class ConnectorManager:
         processed_info : ProcessedInfo
             The processed message to broadcast.
         include : list[str] or None, optional
-            If given, only send to connectors whose source matches one of
-            these patterns.
+            If given, only send to these exact source names.
         exclude : list[str] or None, optional
-            If given, skip connectors whose source matches any of these
-            patterns.
+            If given, skip these exact source names.
 
         Returns
         -------
@@ -165,28 +165,15 @@ class ConnectorManager:
         """
         failures: Dict[str, Exception] = {}
         tasks = []
-        to_connectors = self.connectors
-
-        # Use re.escape for literal matching so special chars in source names
-        # (e.g. brackets) don't break include/exclude filters.
-        if include is not None:
-            to_connectors = [
-                c
-                for c in to_connectors
-                if any(re.match(re.escape(p), c.source) for p in include)
-            ]
-
-        if exclude is not None:
-            to_connectors = [
-                c
-                for c in to_connectors
-                if not any(re.match(re.escape(p), c.source) for p in exclude)
-            ]
-
-        connector_info = f"广播消息到连接器: {to_connectors}"
-        message_info = f"消息内容: {processed_info}"
-        debug_msg = connector_info + "\n" + message_info
-        self.logger.debug(debug_msg)
+        allowed = set(include) if include is not None else None
+        excluded = set(exclude or ())
+        to_connectors = [
+            c for c in self.connectors
+            if c.enable
+            and (allowed is None or c.source in allowed)
+            and c.source not in excluded
+        ]
+        self.logger.debug("广播消息到连接器: %s", [c.source for c in to_connectors])
 
         for connector in to_connectors:
             task = asyncio.create_task(self._safe_send(connector, processed_info))
@@ -218,7 +205,11 @@ class ConnectorManager:
             Re-raised after logging if the send fails.
         """
         try:
-            await connector.send_message(processed_info)
+            if await connector.send_message(processed_info) is False:
+                raise ConnectorSendError(f"{connector.source} 未能投递全部消息")
+        except ConnectorSendError as e:
+            self.logger.warning(f"发送消息到 {connector.source} 失败: {e}")
+            raise
         except Exception as e:
             error_msg = str(e) + "\n" + traceback.format_exc()
             self.logger.error(f"发送消息到 {connector.source} 失败: {error_msg}")

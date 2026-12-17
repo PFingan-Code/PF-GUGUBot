@@ -110,6 +110,29 @@ class BasicSystem:
 
         return True
 
+    def get_qq_source_name(self) -> str:
+        return self.config.get_keys(["connector", "QQ", "source_name"], "QQ")
+
+    def automatic_forward_exclusions(self, info: BroadcastInfo) -> Optional[List[str]]:
+        """自动转发时排除的连接器。None 表示禁止转发，仍可回复当前会话。"""
+        if info.event_type != "message" or info.event_sub_type == "private":
+            return None
+
+        if info.event_sub_type == "group" and info.source.is_from(self.get_qq_source_name()):
+            admin_groups = self.config.get_keys(
+                ["connector", "QQ", "permissions", "admin_group_ids"], []
+            )
+            if any(str(info.source_id) == str(gid) for gid in admin_groups if gid):
+                return None
+
+        manager = self.system_manager.connector_manager
+        source = info.receiver_source or info.source.origin
+        connector = manager.get_connector(source)
+        if connector is not None and not connector.enable_send:
+            return None
+
+        return [source] + [c.source for c in manager.connectors if not c.enable_receive]
+
     @staticmethod
     def create_processed_info(broadcast_info: BroadcastInfo) -> ProcessedInfo:
         """创建用于转发的处理后消息对象。

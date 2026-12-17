@@ -68,7 +68,9 @@ class CrossBroadcastSystem(BasicSystem):
             )
             if reply_images := await self._get_reply_images(broadcast_info.message):
                 remaining = remaining + reply_images
-            return await self._broadcast_to(broadcast_info, remaining, mc_source)
+            await self._broadcast_to(broadcast_info, remaining, mc_source)
+            # MC 停用时也消费命令，避免原文回落到 echo 转发给其它平台。
+            return True
 
         # MC 端: !!qq <消息> -> 仅广播到 QQ
         # source_name == mc_source：本机（主服）玩家直接发送

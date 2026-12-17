@@ -131,7 +131,7 @@ class QQParser(BasicParser):
 
             echo = message_data.get("echo")  # 处理API调用的返回结果
             if echo:
-                self.connector.bot.function_return[echo] = message_data
+                self.connector.bot.resolve_response(message_data)
                 return None
 
             event_type = message_data.get("post_type", "")
@@ -167,7 +167,7 @@ class QQParser(BasicParser):
 
                 sender = message_data.get("sender", {})
                 sender_name = sender.get("card") or sender.get("nickname")
-                sender_id = str(sender.get("user_id"))
+                sender_id = str(message_data.get("user_id") or sender.get("user_id"))
 
                 # 检查是否应该排除此用户的消息
                 if await self._should_exclude_user(sender_id):
@@ -190,7 +190,9 @@ class QQParser(BasicParser):
                     sender=sender_name,
                     sender_id=sender_id,
                     receiver=receiver,  # 从回复消息中解析的接收者
-                    is_admin=self._is_admin(source_id) or self._is_admin(sender_id),
+                    is_admin=self._is_admin(
+                        sender_id, source_id if source_type == "group" else None
+                    ),
                 )
 
             else:
@@ -218,20 +220,20 @@ class QQParser(BasicParser):
             self.logger.error(f"QQ消息解析失败: {error_msg}")
             raise
 
-    def _is_admin(self, sender_id) -> bool:
-        """检查是否是管理员"""
+    def _is_admin(self, sender_id, group_id=None) -> bool:
+        """QQ 号与群号属于不同的 ID 空间。"""
         config = self.system_manager.config
         admin_ids = config.get_keys(["connector", "QQ", "permissions", "admin_ids"], [])
         admin_groups = config.get_keys(
             ["connector", "QQ", "permissions", "admin_group_ids"], []
         )
 
-        if str(sender_id) in [str(i) for i in admin_ids + admin_groups]:
-            return True
-        return False
+        return any(str(sender_id) == str(i) for i in admin_ids if i) or (
+            group_id is not None and any(str(group_id) == str(i) for i in admin_groups if i)
+        )
 
-    def _friend_is_admin(self, message_data, event_type: str) -> bool:
-        """检查是否是好友管理员"""
+    def _allow_private_message(self, message_data, event_type: str) -> bool:
+        """兼容旧配置。私聊事件不能证明好友身份，管理权限仍需显式配置。"""
         if event_type != "message":
             return False
 
@@ -245,17 +247,14 @@ class QQParser(BasicParser):
         return friend_is_admin and is_private_chat
 
     def _is_valid_source(self, message_data, event_type: str) -> bool:
-        friend_is_admin = self._friend_is_admin(message_data, event_type)
+        allow_private = self._allow_private_message(message_data, event_type)
 
-        if event_type == "message":
-            source_id = (
-                message_data.get("user_id")
-                if message_data.get("message_type") == "private"
-                else message_data.get("group_id")
-            )
-        else:
-            # 对于 notice 和 request 类型，直接使用 user_id 或 group_id
-            source_id = message_data.get("group_id") or message_data.get("user_id")
+        is_group = (
+            message_data.get("message_type") != "private"
+            if event_type == "message"
+            else bool(message_data.get("group_id"))
+        )
+        source_id = message_data.get("group_id" if is_group else "user_id")
 
         admin_ids = self.connector.config.get_keys(
             ["connector", "QQ", "permissions", "admin_ids"], []
@@ -267,9 +266,8 @@ class QQParser(BasicParser):
             ["connector", "QQ", "permissions", "group_ids"], []
         )
 
-        valid_source = [str(i) for i in admin_ids + admin_groups + group_ids]
-
-        return friend_is_admin or str(source_id) in valid_source
+        allowed = admin_groups + group_ids if is_group else admin_ids
+        return allow_private or any(str(source_id) == str(i) for i in allowed if i)
 
     async def _should_exclude_user(self, user_id: str) -> bool:
         """检查用户是否应该被排除（完全忽略其消息）

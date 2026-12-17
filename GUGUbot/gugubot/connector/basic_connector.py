@@ -8,15 +8,19 @@ from gugubot.parser.basic_parser import BasicParser
 from gugubot.utils.types import ProcessedInfo
 
 
+class ConnectorSendError(RuntimeError):
+    """A connector could not deliver a message to its intended destination."""
+
+
 class BasicConnector(ABC):
     """Abstract base connector class.
 
     Attributes
     ----------
+    config_key : str
+        Stable section name under ``connector``.
     source : str
-        Identifier or description of the underlying source (for example a
-        URL, websocket address, or client name).  Concrete implementations
-        should set this value to describe where messages come from.
+        Display name used by Source and message routing.
     builder : Any
         Object responsible for building outgoing messages from internal
         message objects into the raw format required by the source.
@@ -36,7 +40,10 @@ class BasicConnector(ABC):
         logger: Any = None,
         config: Optional[BotConfig] = None,
     ) -> None:
-        self.source: str = source
+        if config is None:
+            raise TypeError("A connector requires a BotConfig")
+        self.config_key = source
+        self.source = source
         self._parser_class: Optional[Type[BasicParser]] = parser
         self._parser_instance: Optional[BasicParser] = None
         self.builder: Any = builder
@@ -45,16 +52,27 @@ class BasicConnector(ABC):
             None  # Will be set when registered to ConnectorManager
         )
         self.logger: Any = logger
-        self.config: BotConfig = config or {}
+        self.config = config
         self.enable: bool = self.config.get_keys(
-            ["connector", self.source, "enable"], True
+            ["connector", self.config_key, "enable"], True
         )
         self.enable_receive: bool = self.config.get_keys(
-            ["connector", self.source, "enable_receive"], self.enable
+            ["connector", self.config_key, "enable_receive"], self.enable
         )
         self.enable_send: bool = self.config.get_keys(
-            ["connector", self.source, "enable_send"], self.enable
+            ["connector", self.config_key, "enable_send"], self.enable
         )
+
+    def _websocket_ping(self, interval: int, timeout: int) -> tuple[int, int]:
+        """Validate before starting the listener, where a bad pair would kill the thread."""
+        section = ["connector", self.config_key, "connection"]
+        interval = self.config.get_keys([*section, "ping_interval"], interval)
+        timeout = self.config.get_keys([*section, "ping_timeout"], timeout)
+        if isinstance(interval, int) and isinstance(timeout, int):
+            if interval == timeout == 0 or 0 <= timeout < interval:
+                return interval, timeout
+        self.server.logger.warning(f"[{self.source}] 心跳间隔或超时配置无效，已禁用心跳")
+        return 0, 0
 
     @property
     def parser(self) -> Optional[BasicParser]:
@@ -87,7 +105,7 @@ class BasicConnector(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def send_message(self, processed_info: ProcessedInfo) -> None:
+    async def send_message(self, processed_info: ProcessedInfo) -> Optional[bool]:
         """Send a message through the connector.
 
         Parameters
@@ -99,8 +117,8 @@ class BasicConnector(ABC):
 
         Notes
         -----
-        Implementations may check ``self.enable_send`` and return early if
-        disabled.
+        Return False or raise ConnectorSendError on delivery failure.
+        Existing connectors may return None on success or when skipped.
         """
         raise NotImplementedError
 

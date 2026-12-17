@@ -122,7 +122,7 @@ class OpenQQBotConnector(BasicConnector):
     # 连接器级调试命令（OpenID 查询，部署/排障用，在广播管线前拦截）
     DEBUG_COMMANDS = ("/groupId", "/userId", "/botId")
 
-    def __init__(self, server, config: Optional[BotConfig] = None):
+    def __init__(self, server, config: BotConfig):
         source_name = config.get_keys(
             ["connector", self.SECTION, "source_name"], "OpenQQBot"
         )
@@ -146,6 +146,11 @@ class OpenQQBotConnector(BasicConnector):
         # 只落 lastResort 裸 stderr。挂转发 handler 后一处 attach 全子包受益；
         # 按属性防重挂（MCDR 插件重载时模块级 logger 仍存活）
         handler = getattr(self._diag_logger, "_mcdr_forward_handler", None)
+        if handler is not None and not isinstance(handler, _MCDRForwardHandler):
+            # MCDR 已重新导入插件模块，旧 handler 仍引用上一次加载的实现。
+            self._diag_logger.removeHandler(handler)
+            handler.close()
+            handler = None
         if handler is None:
             handler = _MCDRForwardHandler(self)
             handler.setLevel(logging.INFO)
@@ -257,32 +262,30 @@ class OpenQQBotConnector(BasicConnector):
             f"{self.log_prefix} "
             f"{self.server.tr('gugubot.connector.open-qq-bot.try_connect')}"
         )
-        self.gateway.connect()
+        await asyncio.to_thread(self.gateway.connect)
 
     async def disconnect(self) -> None:
-        self.gateway.stop()
+        await asyncio.to_thread(self.gateway.stop)
         self.logger.info(
             f"{self.log_prefix} {self.server.tr('gugubot.connector.open-qq-bot.closed')}"
         )
 
     @property
     def connected(self) -> bool:
-        """官方网关是否在线（网关线程存活即视为在线/重连中）。
-
-        健康检查面：网关线程意外死亡时插件仍显示已加载，可通过此属性
-        探测真实连接状态（避免「线程已死但插件看起来正常」）。
-        """
-        return bool(self.enable and self.gateway.alive)
+        """官方网关已鉴权，且连接尚未关闭。"""
+        return self.enable and self.gateway.connected
 
     async def on_message(self, raw: dict) -> None:
         """直接注入一个官方事件（dict 形态），供测试或其他插件调用。"""
         self._dispatch_event(raw)
 
-    async def send_message(self, processed_info: ProcessedInfo) -> None:
+    async def send_message(self, processed_info: ProcessedInfo) -> Optional[bool]:
         if not self.enable:
             return
+        if not self.app_id or not self.app_secret:
+            return False
         # ApiClient 为同步阻塞实现，放入线程避免阻塞 MCDR 事件循环
-        await asyncio.to_thread(self._send_sync, processed_info)
+        return await asyncio.to_thread(self._send_sync, processed_info)
 
     # ---- 入站 ----
 
@@ -482,7 +485,7 @@ class OpenQQBotConnector(BasicConnector):
 
     def _schedule_debug_reply(self, chat_id: str, text: str, msg_id, is_group: bool) -> None:
         """调度调试命令的被动回复任务（真正的发送见 _debug_reply）。"""
-        if not chat_id:
+        if not chat_id or not self.app_id or not self.app_secret:
             return
         self.server.schedule_task(
             self._debug_reply_task(chat_id, text, msg_id, is_group)
@@ -624,8 +627,8 @@ class OpenQQBotConnector(BasicConnector):
         return max(1, len(self._plan_chunks(target_type, plain, images,
                                             has_mention)))
 
-    def _send_sync(self, processed_info: ProcessedInfo) -> None:
-        """阻塞发送实现（由 send_message 通过 asyncio.to_thread 调用）。"""
+    def _send_sync(self, processed_info: ProcessedInfo) -> Optional[bool]:
+        """无目标时跳过，任一目标未完整送达时返回 False，继续投递其他目标。"""
         source = processed_info.source
         message = self._strip_color_codes(list(processed_info.processed_message or []))
 
@@ -647,6 +650,9 @@ class OpenQQBotConnector(BasicConnector):
             self.log_prefix, list(resolved.items()) or "无",
             source.origin, processed_info.source_id,
         )
+        if not resolved:
+            return
+        delivered = True
         for target_id, target_type in resolved.items():
             # @ 提及仅在群聊渲染，且必须走 Markdown；私聊保持纯文本
             if target_type == "group":
@@ -675,6 +681,7 @@ class OpenQQBotConnector(BasicConnector):
             # 主动消息配额（官方：单群 20 条/分钟、1000 条/天、Bot 全局 30~60
             # 条/分钟）；被动回复不占配额；分片按实际 API 请求数记账
             if anchor_id is None and not self.quota.allow_many(target_id, needed):
+                delivered = False
                 self.logger.warning(
                     f"{self.log_prefix} 主动消息配额已用尽（{target_id}: "
                     f"{self.per_minute}/分钟、{self.per_day}/天），丢弃本条"
@@ -687,52 +694,29 @@ class OpenQQBotConnector(BasicConnector):
                 anchor_id, target_plain[:120],
             )
             try:
-                if target_type == "private":
-                    try:
+                try:
+                    if target_type == "private":
                         sent = self.api.send_c2c_text(target_id, target_plain, msg_id=anchor_id)
-                    except ApiError as e:
-                        if not (anchor_id and e.has_code(*ERR_PASSIVE_EXPIRED)):
-                            raise
-                        sent = True
-                        if anchor_id and self.passive_pool:
-                            self.passive_pool.invalidate(target_id, anchor_id)
-                        self._send_active_fallback(target_id, target_type, target_plain, target_images)
-                elif target_images or has_mention:
-                    content = self._markdown_content(target_plain, target_images)
-                    try:
+                    elif target_images or has_mention:
+                        content = self._markdown_content(target_plain, target_images)
                         sent = self.api.send_group_markdown(target_id, content,
                                                             msg_id=anchor_id,
                                                             seqs=pooled_seqs)
-                    except ApiError as e:
-                        if not (anchor_id and e.has_code(*ERR_PASSIVE_EXPIRED)):
-                            raise
-                        sent = True
-                        if anchor_id and self.passive_pool:
-                            self.passive_pool.invalidate(target_id, anchor_id)
-                        # 降级传纯文本 + 图片列表，由 _send_active_fallback
-                        # 统一拼装 Markdown（避免图片 URL 重复追加）
-                        self._send_active_fallback(target_id, target_type, target_plain, target_images)
-                else:
-                    try:
+                    else:
                         sent = self.api.send_group_text(target_id, target_plain,
                                                         msg_id=anchor_id,
                                                         seqs=pooled_seqs)
-                    except ApiError as e:
-                        if not (anchor_id and e.has_code(*ERR_PASSIVE_EXPIRED)):
-                            raise
-                        sent = True
-                        if anchor_id and self.passive_pool:
-                            self.passive_pool.invalidate(target_id, anchor_id)
-                        self._send_active_fallback(target_id, target_type, target_plain, target_images)
+                except ApiError as e:
+                    if not (anchor_id and e.has_code(*ERR_PASSIVE_EXPIRED)):
+                        raise
+                    sent = None
                 if sent is None and anchor_id:
-                    # send_* 在一片未发出时返回 None（SeqManager 上限）而非抛错，
-                    # 此时消息未发出：降级为主动消息，避免静默丢失
-                    if anchor_id and self.passive_pool:
+                    # 被动锚点过期或次数耗尽，且尚无分片送达，允许整体降级。
+                    if self.passive_pool:
                         self.passive_pool.invalidate(target_id, anchor_id)
-                    self.logger.info(
-                        f"{self.log_prefix} 被动回复次数耗尽，降级为主动消息发送到 {target_id}"
-                    )
-                    self._send_active_fallback(target_id, target_type, target_plain, target_images)
+                    if not self._send_active_fallback(target_id, target_type, target_plain, target_images):
+                        delivered = False
+                        continue
                 self._diag("%s 发送成功 → %s", self.log_prefix, target_id)
             except PartialDelivery as e:
                 # 分片部分送达：整体降级重发会重复已送达内容；失败原因是
@@ -778,6 +762,7 @@ class OpenQQBotConnector(BasicConnector):
                             else:
                                 self.api.send_group_text(target_id, chunk)
                         except Exception as send_err:
+                            delivered = False
                             # 补发失败不得逃逸出本处理器（同级 handler 不拦截
                             # handler 内新抛的异常）：中止补发并告警，其余目标
                             # 照常投递——降级路径不得比主路径更脆
@@ -787,12 +772,15 @@ class OpenQQBotConnector(BasicConnector):
                                 f"{len(suffix) - idx} 片未送达：{send_err}"
                             )
                             break
-                elif resend:
-                    self.logger.warning(
-                        f"{self.log_prefix} 主动消息配额不足（{target_id}），"
-                        f"剩余 {e.remaining} 片丢弃"
-                    )
+                else:
+                    delivered = False
+                    if resend:
+                        self.logger.warning(
+                            f"{self.log_prefix} 主动消息配额不足（{target_id}），"
+                            f"剩余 {e.remaining} 片丢弃"
+                        )
             except Exception as e:
+                delivered = False
                 code = getattr(e, "err_code", None) or getattr(e, "api_code", "?")
                 self.logger.warning(
                     f"{self.log_prefix} 发送到 {target_id} 失败（{code}）：{e}"
@@ -801,6 +789,7 @@ class OpenQQBotConnector(BasicConnector):
                 if pooled_anchor:
                     # 预留块不回退（见 PassiveMsgPool）；仅及时淘汰已用尽条目
                     self.passive_pool.release(target_id, pooled_anchor)
+        return delivered
 
     def _resolve_targets(self, processed_info: ProcessedInfo) -> dict:
         """解析投递目标。
@@ -842,7 +831,7 @@ class OpenQQBotConnector(BasicConnector):
             return raw.get("id")
         return None
 
-    def _send_active_fallback(self, target_id, target_type, plain, images):
+    def _send_active_fallback(self, target_id, target_type, plain, images) -> bool:
         """被动回复窗口失效（40034005 等）时的主动消息降级。
 
         ``plain`` 必须是不含图片 Markdown 的纯文本：图片统一由本方法
@@ -856,7 +845,7 @@ class OpenQQBotConnector(BasicConnector):
             self.logger.warning(
                 f"{self.log_prefix} 主动消息配额已用尽（{target_id}），降级发送已丢弃"
             )
-            return
+            return False
         self.logger.info(
             f"{self.log_prefix} 被动回复失效，降级为主动消息发送到 {target_id}"
         )
@@ -866,3 +855,4 @@ class OpenQQBotConnector(BasicConnector):
             self.api.send_group_markdown(target_id, self._markdown_content(plain, images))
         else:
             self.api.send_group_text(target_id, plain)
+        return True

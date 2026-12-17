@@ -118,10 +118,7 @@ class WebSocketClient:
             on_close=self._on_close_callback,
         )
 
-        run_kwargs = {}
-
-        if reconnect > 0:
-            run_kwargs["reconnect"] = reconnect
+        run_kwargs = {"reconnect": max(0, reconnect)}
 
         if ping_interval > 0:
             run_kwargs["ping_interval"] = ping_interval

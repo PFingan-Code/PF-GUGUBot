@@ -22,7 +22,7 @@ class TestConnector(BasicConnector):
     def __init__(
         self,
         server: Any,
-        config: Optional[BotConfig] = None,
+        config: BotConfig,
         logger: Optional[logging.Logger] = None,
     ) -> None:
         """Initialize the test connector.
@@ -38,7 +38,7 @@ class TestConnector(BasicConnector):
             source="test", server=server, logger=logger or server.logger, config=config
         )
         # Reuse show_message_in_console as the master toggle for TestConnector
-        self.enable = config.get_keys(["GUGUBot", "show_message_in_console"], True)
+        self.enable = config.get_keys(["GUGUBot", "show_message_in_console"], False)
         self.enable_send = self.enable
         self.enable_receive = self.enable
 

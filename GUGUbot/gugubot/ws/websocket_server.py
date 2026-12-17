@@ -6,7 +6,6 @@ A simple WebSocket server implementation based on the websocket-server library.
 import json
 import logging
 import threading
-import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional
 
@@ -204,36 +203,20 @@ class WebSocketServer:
 
         try:
             if self.server:
-                client_count = len(self.clients)
-                if client_count > 0:
-                    self.logger.info("正在断开 %s 个客户端...", client_count)
-
-                    for client in self.clients.copy():
+                # Stop the accept loop before closing its socket. The library's
+                # shutdown_gracefully() reverses this order (WinError 10038).
+                self.server.shutdown()
+                try:
+                    for client in self.get_clients():
                         try:
                             self.server.send_message(
                                 client, json.dumps({"type": "server_shutdown"})
                             )
-                        except Exception:
-                            pass
-
-                        try:
-                            if hasattr(self.server, "disconnect_client"):
-                                self.server.disconnect_client(
-                                    client, status=1000, reason="Server shutdown"
-                                )
-                            elif "handler" in client:
-                                handler = client["handler"]
-                                if hasattr(handler, "request"):
-                                    handler.request.close()
-                        except Exception:
-                            pass
-
-                    time.sleep(0.5)
-
-                if hasattr(self.server, "shutdown_gracefully"):
-                    self.server.shutdown_gracefully()
-                else:
-                    self.server.shutdown_abruptly()
+                        except OSError:
+                            pass  # Peer already closed.
+                    self.server.disconnect_clients_gracefully()
+                finally:
+                    self.server.server_close()
 
             if self.server_thread and self.server_thread.is_alive():
                 self.server_thread.join(timeout=timeout)
