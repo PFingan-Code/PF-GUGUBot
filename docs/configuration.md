@@ -53,7 +53,7 @@ connector:
     source_name: "QQ"         # 显示名称
     enable: true              # 是否启用
     enable_receive: true      # 是否接收其他连接器转发的消息
-    enable_send: true         # 是否接收广播发送的消息
+    enable_send: true         # 是否自动转发本连接器的消息到其他平台
     
     connection:               # 连接设置
       host: 127.0.0.1         # 主机地址
@@ -64,6 +64,8 @@ connector:
       ca_certs: ""            # 证书路径
       sslopt: {}              # SSL 选项
       reconnect: 5            # 重连时间（秒）
+      ping_interval: 0        # 心跳间隔（秒），0 表示关闭
+      ping_timeout: 0         # 心跳超时（秒），启用时须小于间隔，0 表示不检测超时
       max_wait_time: 5        # 最大等待时间（秒）
       token: ""               # 令牌（强力推荐，跟QQ机器人设置的token一样即可）
     
@@ -84,7 +86,7 @@ connector:
       notice_forward_groups:  # 通知专用转发群号 :: 开关服/进出/成就/死亡通知转发到这些群（留空则使用forward_group_ids）
         - 
       
-      friend_is_admin: false  # 好友是否自动拥有管理权限
+      friend_is_admin: false  # 允许非管理员私聊，不授予管理权限
       
       custom_group_name:      # 自定义群名显示
         726741344: "定制的显示群名"
@@ -96,7 +98,7 @@ connector:
       - "{display_name} 的 {sender} : ": 1
     
     others:
-      forward_other_bot: false  # 是否转发官方机器人的消息
+      forward_other_bot: false  # 保留配置，当前不区分其他机器人的回复
       change_group_card: true  # 是否修改群员群名片（绑定ID时自动修改群名片为游戏名）
 ```
 
@@ -118,7 +120,7 @@ connector:
 | `group_ids` | 要监听消息的群号 |
 | `forward_group_ids` | MC 消息的转发目标群号，留空时使用 `group_ids`，可实现「监听一个群、转发到另一个群」 |
 | `notice_forward_groups` | 服务器开关机、玩家进出、成就/死亡等通知的专用转发群号，留空时使用 `forward_group_ids` |
-| `friend_is_admin` | 是否给机器人的所有好友管理权限 |
+| `friend_is_admin` | 允许非管理员私聊。此选项不验证好友关系，也不授予管理权限。 |
 | `custom_group_name` | 自定义群名在游戏内的显示 |
 
 #### 消息模板说明
@@ -135,8 +137,10 @@ connector:
 
 | 配置项 | 说明 |
 |--------|------|
-| `enable_receive` | 是否接收其他连接器转发的消息（如 QQ 的 echo 转发不会进入此连接器） |
-| `enable_send` | 是否将此连接器的消息转发到其他连接器（作为消息来源；为 false 时本连接器收到的消息不再向其他平台转发） |
+| `enable_receive` | 是否接收其他连接器自动转发的消息 |
+| `enable_send` | 是否自动转发本连接器收到的消息到其他平台 |
+
+各连接器的 `source_name` 需保持唯一。私聊和 OneBot 管理群消息不会自动转发，关键词回复只发回原会话。显式跨平台命令仍可单独指定目标。
 
 ---
 
@@ -150,7 +154,7 @@ connector:
     source_name: "OpenQQBot"  # 显示名称
     enable: false             # 是否启用
     enable_receive: true      # 是否接收其他连接器转发的消息
-    enable_send: true         # 是否接收广播发送的消息
+    enable_send: true         # 是否自动转发本连接器的消息到其他平台
     verbose: false            # 排障日志 :: 记录每条消息的收发明细
     connection:
       app_id: ""              # 机器人 AppID（QQ 开放平台获取）
@@ -197,7 +201,7 @@ connector:
     source_name: "Minecraft"  # 服务器显示名称
     enable: true              # 是否启用
     enable_receive: true      # 是否接收其他连接器转发的消息
-    enable_send: true         # 是否接收广播发送的消息
+    enable_send: true         # 是否自动转发本连接器的消息到其他平台
     
     # 消息转发选项
     mc_achievement: true      # 转发成就消息
@@ -283,7 +287,9 @@ connector:
       sslopt: {}              # SSL 选项
       reconnect: 5            # 重连时间（秒）
       ping_interval: 5        # 心跳间隔（秒）
-      ping_timeout: 5         # 心跳超时（秒）
+      ping_timeout: 4         # 心跳超时（秒），须小于心跳间隔
+      ping_interval: 0        # 心跳间隔（秒），0 表示关闭
+      ping_timeout: 0         # 心跳超时（秒），启用时须小于间隔，0 表示不检测超时
       max_wait_time: 5        # 最大等待时间（秒）
       token: ""               # 令牌（强力推荐设置）
 ```
