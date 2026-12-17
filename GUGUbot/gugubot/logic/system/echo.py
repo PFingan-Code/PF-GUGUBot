@@ -50,47 +50,12 @@ class EchoSystem(BasicSystem):
         if not self.enable:
             return False
 
-        # QQ 私聊消息不广播（OneBot 与官方机器人连接器同约定，隐私考量；
-        # 官方连接器按配置的显示名判断——其 origin 是显示名而非段名）
-        if broadcast_info.event_sub_type == "private" and (
-            broadcast_info.source.is_from("QQ")
-            or broadcast_info.source.is_from(
-                self.config.get_keys(
-                    ["connector", "open-qq-bot", "source_name"], "OpenQQBot"
-                )
-            )
-        ):
-            return False
-
-        # 检查是否是QQ管理群的消息，如果是则不广播
-        if broadcast_info.source.is_from("QQ") and broadcast_info.event_sub_type == "group":
-            admin_group_ids = self.config.get_keys(
-                ["connector", "QQ", "permissions", "admin_group_ids"], []
-            )
-            if broadcast_info.source_id and str(broadcast_info.source_id) in [
-                str(i) for i in admin_group_ids if i
-            ]:
-                # 管理群消息不广播，直接返回False
-                return False
-
-        if broadcast_info.event_type != "message":
-            return False
-
-        # 若消息来源 connector 的 enable_send=False，直接不转发（return），而不是仅从目标里排除
-        source_name = broadcast_info.receiver_source or broadcast_info.source.origin
-        source_connector = self.system_manager.connector_manager.get_connector(source_name)
-        if source_connector is not None and not source_connector.enable_send:
+        exclude_sources = self.automatic_forward_exclusions(broadcast_info)
+        if exclude_sources is None:
             return False
 
         try:
-            # 准备转发的消息
             processed_info = self.create_processed_info(broadcast_info)
-
-            # 转发到其他平台（排除：来源 connector、enable_receive=False、enable_send=False 的目标）
-            exclude_sources = [source_name]
-            for c in self.system_manager.connector_manager.connectors:
-                if not c.enable_receive:
-                    exclude_sources.append(c.source)
             await self.system_manager.connector_manager.broadcast_processed_info(
                 processed_info, exclude=exclude_sources
             )

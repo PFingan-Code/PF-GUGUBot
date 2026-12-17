@@ -65,7 +65,7 @@ class BoundSystem(BasicSystem):
             # （分支判定不依赖可改的显示名；清理时的平台键与绑定时一致）
             if isinstance(broadcast_info.raw, dict) and "member_openid" in broadcast_info.raw:
                 return await self._handle_quit_member_official(broadcast_info)
-            if broadcast_info.source.is_from("QQ"):
+            if broadcast_info.source.is_from(self.get_qq_source_name()):
                 return await self._handle_quit_member(broadcast_info)
             return False
 
@@ -362,11 +362,15 @@ class BoundSystem(BasicSystem):
                 target_id: str,
             ):
                 """如果是QQ来源，则设置群名片"""
-                if platform == "QQ" and self.config.get_keys(
-                    ["connector", "QQ", "others", "change_group_card"], True
+                if (
+                    platform == self.get_qq_source_name()
+                    and broadcast_info.event_sub_type == "group"
+                    and self.config.get_keys(
+                        ["connector", "QQ", "others", "change_group_card"], True
+                    )
                 ):
                     await self.system_manager.connector_manager.get_connector(
-                        "QQ"
+                        platform
                     ).bot.set_group_card(
                         group_id=int(broadcast_info.source_id),
                         user_id=int(target_id),
@@ -600,57 +604,47 @@ class BoundSystem(BasicSystem):
         for name in player_names:
             self.whitelist.remove_player(name)
 
-    async def _get_member_in_all_groups(self) -> set:
+    async def _get_member_in_all_groups(self) -> Optional[set]:
         """获取所有群（包括普通群和管理群）中的成员ID集合
 
         Returns
         -------
-        set
-            所有群成员的QQ ID集合
+        set or None
+            所有群成员的 QQ ID 集合。查询不完整时返回 None，避免误清理绑定。
         """
-        member_id_set = set()
-
-        # 获取配置中的群ID列表
         group_ids = self.config.get_keys(
             ["connector", "QQ", "permissions", "group_ids"], []
         )
         admin_group_ids = self.config.get_keys(
             ["connector", "QQ", "permissions", "admin_group_ids"], []
         )
+        groups = {gid for gid in group_ids + admin_group_ids if gid}
+        connector = self.system_manager.connector_manager.get_connector(
+            self.get_qq_source_name()
+        )
+        if not groups or not getattr(connector, "bot", None):
+            return None
 
-        # 合并所有群ID
-        all_group_ids = set(group_ids + admin_group_ids)
-
-        if not all_group_ids:
-            return member_id_set
-
-        # 获取QQ连接器
-        try:
-            qq_connector = self.system_manager.connector_manager.get_connector("QQ")
-            if not qq_connector or not qq_connector.bot:
-                return member_id_set
-
-            # 遍历所有群，获取成员列表
-            for group_id in all_group_ids:
-                if not group_id:
-                    continue
-                try:
-                    member_list_result = await qq_connector.bot.get_group_member_list(
-                        group_id=int(group_id)
-                    )
-                    if member_list_result and member_list_result.get("status") == "ok":
-                        members = member_list_result.get("data", [])
-                        for member in members:
-                            user_id = str(member.get("user_id", ""))
-                            if user_id:
-                                member_id_set.add(user_id)
-                except Exception as e:
-                    self.logger.error(f"获取群 {group_id} 成员列表失败: {e}")
-                    continue
-        except Exception as e:
-            self.logger.error(f"获取群成员列表失败: {e}")
-
-        return member_id_set
+        member_ids = set()
+        for group_id in groups:
+            try:
+                result = await connector.bot.get_group_member_list(group_id=int(group_id))
+                if (
+                    not result
+                    or result.get("status") != "ok"
+                    or not isinstance(result.get("data"), list)
+                ):
+                    self.logger.warning(f"群 {group_id} 成员列表不可用，跳过绑定清理")
+                    return None
+                for member in result["data"]:
+                    if not member.get("user_id"):
+                        self.logger.warning(f"群 {group_id} 成员数据不完整，跳过绑定清理")
+                        return None
+                    member_ids.add(str(member["user_id"]))
+            except Exception as e:
+                self.logger.error(f"获取群 {group_id} 成员列表失败: {e}")
+                return None
+        return member_ids
 
     async def _send_quit_notification_to_admin_groups(
         self, user_id: str, group_id: str, player: Optional[Player] = None
@@ -697,7 +691,9 @@ class BoundSystem(BasicSystem):
             notification_msg = "\n".join(notification_parts)
 
             # 获取QQ连接器
-            qq_connector = self.system_manager.connector_manager.get_connector("QQ")
+            qq_connector = self.system_manager.connector_manager.get_connector(
+                self.get_qq_source_name()
+            )
             if not qq_connector or not qq_connector.bot:
                 return
 
@@ -757,7 +753,11 @@ class BoundSystem(BasicSystem):
 
             # 获取该用户的绑定信息（平台键与绑定时写入的 source.origin 一致）
             platform = broadcast_info.source.origin
-            player = self.player_manager.get_player(user_id, platform=platform)
+            player = next(
+                (p for p in self.player_manager.get_all_players()
+                 if user_id in p.accounts.get(platform, [])),
+                None,
+            )
 
             # 如果退群的是普通群，发送通知到管理群
             if is_normal_group and not is_admin_group:
@@ -769,7 +769,7 @@ class BoundSystem(BasicSystem):
             all_member_ids = await self._get_member_in_all_groups()
 
             # 如果用户不在任何群中，执行清理
-            if user_id not in all_member_ids and player:
+            if all_member_ids is not None and user_id not in all_member_ids and player:
                 await self._cleanup_quit_player(player, platform, user_id)
                 self.logger.info(f"已清理退群用户 {user_id} 的绑定信息")
                 return True
@@ -1086,31 +1086,19 @@ class BoundSystem(BasicSystem):
 
     ############################################################## 多余绑定检查 ##############################################################
 
-    async def _get_extra_bound_member(self) -> List[tuple]:
-        """获取不在群里的多余绑定成员
-
-        Returns
-        -------
-        List[tuple]
-            多余绑定成员列表，元组格式: (qq_id, player_names)
-        """
-        extra_bound_members = []
-
-        # 获取所有群成员ID
+    async def _get_extra_bound_member(self) -> Optional[List[tuple[str, Player]]]:
+        """返回已离开所有监听群的 (QQ 号, 玩家)，成员查询不完整时返回 None。"""
         all_member_ids = await self._get_member_in_all_groups()
+        if all_member_ids is None:
+            return None
 
-        # 检查每个绑定的QQ账号是否还在群中
-        for player in self.player_manager.get_all_players():
-            qq_accounts = player.accounts.get("QQ", [])
-            for qq_id in qq_accounts:
-                if qq_id not in all_member_ids:
-                    # 获取该QQ绑定的所有玩家名（转换为字符串）
-                    player_names = [str(name) for name in player.java_name] + [
-                        str(name) for name in player.bedrock_name
-                    ]
-                    extra_bound_members.append((qq_id, player_names))
-
-        return extra_bound_members
+        platform = self.get_qq_source_name()
+        return [
+            (qq_id, player)
+            for player in self.player_manager.get_all_players()
+            for qq_id in player.accounts.get(platform, [])
+            if str(qq_id) not in all_member_ids
+        ]
 
     async def _handle_check_extra_bound(self, broadcast_info: BroadcastInfo) -> bool:
         """处理多余绑定检查命令
@@ -1118,6 +1106,11 @@ class BoundSystem(BasicSystem):
         检查有哪些绑定的用户不在群里
         """
         result = await self._get_extra_bound_member()
+        if result is None:
+            await self.reply(
+                broadcast_info, [MessageBuilder.text("无法获取完整群成员列表，已跳过检查")]
+            )
+            return True
 
         if not result:
             await self.reply(
@@ -1126,8 +1119,8 @@ class BoundSystem(BasicSystem):
             return True
 
         reply_msg = ["多余绑定检查:"]
-        for qq_id, player_names in result:
-            player_name_str = ", ".join(player_names)
+        for qq_id, player in result:
+            player_name_str = ", ".join(map(str, player.java_name + player.bedrock_name))
             reply_msg.append(f"{qq_id}({player_name_str}) 未在群里")
 
         await self.reply(broadcast_info, [MessageBuilder.text("\n".join(reply_msg))])
@@ -1139,37 +1132,22 @@ class BoundSystem(BasicSystem):
         移除所有不在群里的绑定成员
         """
         result = await self._get_extra_bound_member()
+        if result is None:
+            await self.reply(
+                broadcast_info, [MessageBuilder.text("无法获取完整群成员列表，已跳过清理")]
+            )
+            return True
 
         if not result:
             await self.reply(broadcast_info, [MessageBuilder.text("绑定成员都在群里~")])
             return True
 
         reply_msg = ["已将多余已绑定成员移除:"]
-        for qq_id, player_names in result:
-            # 从白名单中移除玩家名
-            if player_names:
-                self._remove_from_whitelist(player_names)
+        platform = self.get_qq_source_name()
+        for qq_id, player in result:
+            await self._cleanup_quit_player(player, platform, qq_id)
 
-            # 从绑定数据中移除该QQ账号
-            # 由于新架构中是以玩家为中心，需要找到对应的玩家并移除QQ账号绑定
-            for player in self.player_manager.get_all_players():
-                if "QQ" in player.accounts and qq_id in player.accounts["QQ"]:
-                    player.accounts["QQ"].remove(qq_id)
-                    # 如果QQ账户列表为空，删除该平台
-                    if not player.accounts["QQ"]:
-                        del player.accounts["QQ"]
-
-                    # 如果该玩家没有任何平台绑定了，删除整个玩家
-                    has_any_account = any(
-                        accounts for accounts in player.accounts.values() if accounts
-                    )
-                    if not has_any_account:
-                        self.player_manager.remove_player(player.name)
-                    break
-
-            self.player_manager.save()
-
-            player_name_str = ", ".join(player_names)
+            player_name_str = ", ".join(map(str, player.java_name + player.bedrock_name))
             reply_msg.append(f"{qq_id}({player_name_str}) 已从绑定中移除")
 
         await self.reply(broadcast_info, [MessageBuilder.text("\n".join(reply_msg))])
