@@ -77,6 +77,7 @@ class Gateway:
         self._heartbeat_interval = 45.0
         self._stop = False
         self._stop_event = threading.Event()
+        self._heartbeat_stop = threading.Event()
         self._fatal = False
         self._reidentify = False
         self._close_code = None
@@ -89,7 +90,17 @@ class Gateway:
         if self.ws:
             self.ws.send(json.dumps(payload))
 
+    def _on_open(self, ws):
+        if self._stop or ws is not self.ws:
+            ws.keep_running = False
+            return
+        # HELLO 的计时从 WebSocket 握手成功开始，不包含 DNS 和 TLS 耗时。
+        threading.Thread(target=self._heartbeat_loop, args=(ws, self._heartbeat_stop),
+                         daemon=True, name="open-qq-bot-heartbeat").start()
+
     def _on_message(self, ws, raw):
+        if self._stop or (self.ws is not None and ws is not self.ws):
+            return
         payload = json.loads(raw)
         op = payload.get("op")
         level = logging.DEBUG if op in (1, 11) else logging.INFO
@@ -142,6 +153,9 @@ class Gateway:
             ws.close()
 
     def _on_close(self, ws, code, msg):
+        if self.ws is not None and ws is not self.ws:
+            return
+        self._ready.clear()
         logger.info("连接关闭：code=%s msg=%s", code, msg)
         if code in FATAL_CLOSE_CODES:
             self._fatal = True
@@ -157,15 +171,23 @@ class Gateway:
         elif code not in RESUME_CLOSE_CODES:
             self._reidentify = True
 
-    def _heartbeat_loop(self, ws):
-        # 必须等鉴权完成（READY/RESUMED）再发心跳，网关不回未鉴权连接的 ACK
-        if not self._hello.wait(timeout=10) or not self._ready.wait(timeout=15):
-            return
+    def _heartbeat_loop(self, ws, stop=None):
+        # 每个连接只等待自己的信号，旧心跳不能清掉下一次握手的 ACK。
+        stop = stop or self._stop_event
+        hello, ready, ack = self._hello, self._ready, self._ack
+        for event, timeout, phase in ((hello, 10, "HELLO"), (ready, 15, "READY/RESUMED")):
+            if stop.is_set():
+                return
+            if not event.wait(timeout=timeout):
+                if not stop.is_set() and ws.keep_running:
+                    logger.warning("等待 %s 超过 %ss，断开重连", phase, timeout)
+                    ws.close()
+                return
         # 日志方案：正常心跳只留 DEBUG（发送 + ACK 各一条），不按拍刷 INFO；
         # 间隔以 HELLO 下发值为准（INFO 打印一次），ACK 超过一个间隔才 WARNING。
         interval = self._heartbeat_interval
         last_beat = None
-        while ws.keep_running and not self._stop:
+        while ws.keep_running and not stop.is_set():
             now = time.monotonic()
             if last_beat is not None:
                 gap = now - last_beat
@@ -175,17 +197,19 @@ class Gateway:
                         "心跳间隔 %.1fs，超过正常间隔 %.1fs", gap, interval
                     )
             last_beat = now
-            self._ack.clear()
+            ack.clear()
             send_at = time.monotonic()
             logger.debug("发送心跳 op=1 seq=%s（间隔 %.1fs）", self.last_seq, interval)
             try:
                 ws.send(json.dumps({"op": 1, "d": self.last_seq}))
             except Exception as e:
-                # 连接已在 run_forever 退出过程中关闭：结束心跳线程即可，
-                # 重连由 run() 中 run_forever 的返回逻辑统一处理
-                logger.debug("心跳发送失败（连接已关闭）：%s", e)
+                if ws.keep_running and not stop.is_set():
+                    logger.warning("心跳发送失败，断开重连：%s", e)
+                    ws.close()
                 return
-            if not self._ack.wait(timeout=interval):
+            if not ack.wait(timeout=interval):
+                if stop.is_set() or not ws.keep_running:
+                    return
                 logger.warning(
                     "心跳 ACK 超过 %.1fs 未返回（正常间隔 %.1fs），断开重连",
                     interval, interval,
@@ -195,9 +219,9 @@ class Gateway:
             # ACK 到手后只补足剩余间隔：节拍从发送时刻起算，避免漂移累计
             # （原实现 ACK 返回后再无条件 sleep(interval)，实际节拍 =
             # interval + ACK 往返耗时）。remaining ≤ 0 时不等待直接进下一拍，
-            # stop() 请求会经由 _stop_event.wait 立即打断。
+            # 本次连接结束时立即打断等待。
             remaining = interval - (time.monotonic() - send_at)
-            self._stop_event.wait(max(0.0, remaining))
+            stop.wait(max(0.0, remaining))
 
     # ---- 对外 ----
 
@@ -219,8 +243,6 @@ class Gateway:
             机器人已下架/封禁（4914/4915）、凭据无效或调用方请求停止。
         """
         while not self._stop:
-            self._hello.clear()
-            self._ready.clear()
             self._reidentify = False
             try:
                 url = self._get_url()
@@ -243,13 +265,21 @@ class Gateway:
             if self._stop:
                 break
             logger.info("连接网关：%s", url)
+            self._heartbeat_stop = threading.Event()
+            self._hello = threading.Event()
+            self._ready = threading.Event()
+            self._ack = threading.Event()
             self.ws = websocket.WebSocketApp(
-                url, on_message=self._on_message, on_close=self._on_close,
+                url, on_open=self._on_open, on_message=self._on_message, on_close=self._on_close,
                 on_error=lambda ws, e: logger.error("WS 错误：%s", e),
             )
-            threading.Thread(target=self._heartbeat_loop, args=(self.ws,),
-                             daemon=True).start()
-            self.ws.run_forever()
+            try:
+                # 重试和关闭码判断由此循环负责，忽略进程级重连设置。
+                self.ws.run_forever(reconnect=0)
+            finally:
+                self._heartbeat_stop.set()
+                self._ack.set()  # 唤醒尚在等待 ACK 的旧心跳线程
+                self._ready.clear()
             if self._stop:
                 break
             if self._fatal:
@@ -302,6 +332,12 @@ class Gateway:
         """网关线程是否存活（健康检查：线程死亡即离线，供连接器探测）。"""
         return bool(self._thread and self._thread.is_alive())
 
+    @property
+    def connected(self) -> bool:
+        """只有当前连接已完成鉴权且仍在运行时才算在线。"""
+        return bool(self.alive and not self._stop and self.ws
+                    and self.ws.keep_running and self._ready.is_set())
+
     def _run_guarded(self):
         try:
             self.run()
@@ -314,5 +350,9 @@ class Gateway:
         """请求停止网关循环并断开当前连接。"""
         self._stop = True
         self._stop_event.set()
-        if self.ws:
-            self.ws.close()
+        self._heartbeat_stop.set()
+        # 拨号中的连接在 _on_open 中终止，避免提前清空正在握手的 sock。
+        ws = self.ws
+        sock = ws.sock if ws else None
+        if sock and sock.connected:
+            ws.close()
