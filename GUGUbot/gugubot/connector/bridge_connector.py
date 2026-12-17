@@ -3,13 +3,11 @@
 import asyncio
 import json
 import time
-import threading
 import traceback
 from typing import Any, Dict, Optional
 
 from gugubot.config import BotConfig
-from gugubot.connector.basic_connector import BasicConnector
-from gugubot.parser.mc_parser import MCParser
+from gugubot.connector.basic_connector import BasicConnector, ConnectorSendError
 from gugubot.utils.types import BroadcastInfo, ProcessedInfo, Source
 from gugubot.ws import WebSocketFactory
 
@@ -24,9 +22,9 @@ class BridgeConnector(BasicConnector):
     * ``False`` -- connect to the main server as a client.
     """
 
-    def __init__(self, server, config: Optional[BotConfig] = None):
+    def __init__(self, server, config: BotConfig):
         super().__init__(
-            source="minecraft_bridge", parser=MCParser, server=server, config=config
+            source="minecraft_bridge", server=server, config=config
         )
         self.source = source_name = config.get_keys(
             ["connector", "minecraft_bridge", "source_name"], "Bridge"
@@ -37,7 +35,8 @@ class BridgeConnector(BasicConnector):
 
         self._connect_count = 0
         self._client_id = f"{source_name}_{int(time.time() * 1000)}"
-        self._is_reconnecting = False  # guards against concurrent reconnect threads
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._retry: Optional[asyncio.TimerHandle] = None
 
         self.is_main_server = config.get_keys(
             ["connector", "minecraft_bridge", "is_main_server"], True
@@ -46,12 +45,7 @@ class BridgeConnector(BasicConnector):
         self.reconnect = config.get_keys(
             ["connector", "minecraft_bridge", "connection", "reconnect"], 5
         )
-        self.ping_interval = config.get_keys(
-            ["connector", "minecraft_bridge", "connection", "ping_interval"], 5
-        )
-        self.ping_timeout = config.get_keys(
-            ["connector", "minecraft_bridge", "connection", "ping_timeout"], 5
-        )
+        self.ping_interval, self.ping_timeout = self._websocket_ping(5, 4)
         self.use_ssl = config.get_keys(
             ["connector", "minecraft_bridge", "connection", "use_ssl"], False
         )
@@ -74,9 +68,14 @@ class BridgeConnector(BasicConnector):
 
     async def connect(self) -> None:
         """Establish the bridge connection (server or client, per config)."""
-        if self.is_main_server and self.enable:
+        if not self.enable:
+            return
+        if self.ws_client or self.ws_server:
+            await self.disconnect()
+        self._loop = asyncio.get_running_loop()
+        if self.is_main_server:
             self._start_server()
-        elif not self.is_main_server and self.enable:
+        else:
             self._connect_to_server()
 
     def _start_server(self) -> None:
@@ -97,13 +96,6 @@ class BridgeConnector(BasicConnector):
 
     def _connect_to_server(self) -> None:
         """Connect to the main bridge server as a client."""
-        if self.ws_client:
-            try:
-                if self.ws_client.is_connected():
-                    self.ws_client.disconnect(timeout=1)
-            except Exception:
-                pass
-
         self._connect_count += 1
 
         if self._connect_count > 1:
@@ -123,7 +115,8 @@ class BridgeConnector(BasicConnector):
         )
 
         self.ws_client.connect(
-            reconnect=self.reconnect,
+            # The MCDR loop owns retries, including clean remote closes.
+            reconnect=0,
             ping_interval=self.ping_interval,
             ping_timeout=self.ping_timeout,
             use_ssl=self.use_ssl,
@@ -149,88 +142,51 @@ class BridgeConnector(BasicConnector):
             f"{self.log_prefix} 客户端断开: {client_address} (剩余: {client_count})"
         )
 
-    def _on_client_open(self, _: Any) -> None:
-        """Handle the client WebSocket connection being established."""
+    def _is_current(self, ws: Any) -> bool:
+        return self.ws_client is not None and self.ws_client.ws is ws
+
+    def _on_client_open(self, ws: Any) -> None:
+        if not self._is_current(ws):
+            ws.keep_running = False
+            return
         self.logger.info(f"{self.log_prefix} 连接成功 ~")
 
-    def _on_client_error(self, _: Any, error: Exception) -> None:
-        """Handle a client WebSocket connection error."""
-        self.logger.error(
-            f"{self.log_prefix} 连接错误: {type(error).__name__} - {error}"
-        )
+    def _on_client_error(self, ws: Any, error: Exception) -> None:
+        if self._is_current(ws):
+            self.logger.error(
+                f"{self.log_prefix} 连接错误: {type(error).__name__} - {error}"
+            )
 
-    def _on_client_close(self, ws, _: int, reason: str) -> None:
-        """Handle the client WebSocket connection closing; schedule reconnect."""
-
-        # Ignore stale close events from previous connections
-        if self.ws_client and self.ws_client.ws and self.ws_client.ws != ws:
+    def _on_client_close(self, ws, code: int, reason: str) -> None:
+        """Only the active socket may request a retry on the MCDR loop."""
+        loop = self._loop
+        if not self._is_current(ws) or loop is None or loop.is_closed():
             return
+        self.logger.info(f"{self.log_prefix} 连接已断开 ({code}, {reason})")
+        if self.reconnect > 0:
+            loop.call_soon_threadsafe(self._schedule_reconnect, ws)
 
-        reason_text = f"({reason})" if reason else ""
-        self.logger.info(f"{self.log_prefix} 连接已断开 {reason_text}")
+    def _schedule_reconnect(self, ws: Any) -> None:
+        if not self._is_current(ws) or self._retry is not None:
+            return
+        self.logger.info(f"{self.log_prefix} 将在 {self.reconnect} 秒后重连...")
+        self._retry = self._loop.call_later(self.reconnect, self._reconnect, ws)
 
-        # Schedule a persistent reconnect loop in a background thread
-        if self.reconnect > 0 and self.enable and not self._is_reconnecting:
-            self._is_reconnecting = True
-            self.logger.info(f"{self.log_prefix} 将在 {self.reconnect} 秒后重连...")
-
-            def delayed_reconnect():
-                attempt = 0
-
-                try:
-                    while self.enable:
-                        attempt += 1
-                        time.sleep(self.reconnect)
-
-                        if not self.enable or (
-                            self.ws_client and self.ws_client.is_connected()
-                        ):
-                            return
-
-                        if attempt > 1:
-                            self.logger.info(
-                                f"{self.log_prefix} 尝试重连 (第 {attempt} 次)..."
-                            )
-                        else:
-                            self.logger.info(f"{self.log_prefix} 开始重连...")
-
-                        try:
-                            self._connect_to_server()
-                            return
-                        except Exception as e:
-                            self.logger.error(f"{self.log_prefix} 重连失败: {e}")
-                finally:
-                    self._is_reconnecting = False
-
-            threading.Thread(
-                target=delayed_reconnect,
-                name=f"[GUGUBot]Reconnect_{self._client_id}",
-                daemon=True,
-            ).start()
-
-    def _handle_server_message(self, client: Dict, _: Any, message: str) -> None:
-        """Process a message received on the server side and relay it."""
+    def _reconnect(self, ws: Any) -> None:
+        self._retry = None
+        if not self._is_current(ws):
+            return
         try:
-            message_data = json.loads(message) if isinstance(message, str) else message
+            self._connect_to_server()
+        except Exception:
+            self.logger.exception(f"{self.log_prefix} 重连失败")
+            if self.ws_client:
+                self._schedule_reconnect(self.ws_client.ws)
 
-            # !!qq 等跨平台强制广播命令仅用于单独发送到 QQ，不应原样转发给其它子服务器
-            # （否则其它子服的游戏里会看到带有命令前缀的原始消息）
-            skip_relay = self._is_qq_broadcast_command(message_data)
-
-            # Relay to other connected clients
-            if not skip_relay and self.ws_server and self.ws_server.get_client_count() > 1:
-                message_data["bridge_source"] = client.get("address", ["unknown", 0])[0]
-                sender_id = message_data.get("sender_id", None)
-                message_data["is_admin"] = asyncio.run(self._is_admin(sender_id))
-
-                for other_client in self.ws_server.get_clients():
-                    if other_client["id"] != client["id"]:
-                        self.ws_server.send_message(other_client, message_data)
-
-            asyncio.run(self._process_bridge_message(message_data))
-
-        except Exception as e:
-            self.logger.error(f"{self.log_prefix} 消息处理失败: {e}")
+    def _handle_server_message(self, client: Dict, server: Any, message: str) -> None:
+        """Move dispatch off the WebSocket handler thread."""
+        if self.ws_server and self.ws_server.server is server:
+            self.server.schedule_task(self._dispatch(message, client, server))
 
     def _is_qq_broadcast_command(self, message_data: Dict) -> bool:
         """判断桥接消息是否是子服发来的 !!qq 跨平台广播命令。
@@ -259,21 +215,33 @@ class BridgeConnector(BasicConnector):
 
         return False
 
-    def _handle_client_message(self, _: Any, message: str) -> None:
-        """Process a message received on the client side."""
+    def _handle_client_message(self, ws: Any, message: str) -> None:
+        if self._is_current(ws):
+            self.server.schedule_task(self._dispatch(message, ws=ws))
+
+    async def _dispatch(self, raw: Any, client=None, server=None, ws=None) -> None:
+        """Decode a bridge envelope and relay peer traffic on the MCDR loop."""
+        if not self.enable or (ws is not None and not self._is_current(ws)):
+            return
+        if client is not None and (not self.ws_server or self.ws_server.server is not server):
+            return
         try:
-            message_data = json.loads(message) if isinstance(message, str) else message
-
-            if (
-                isinstance(message_data, dict)
-                and message_data.get("type") == "server_shutdown"
-            ):
+            data = json.loads(raw) if isinstance(raw, str) else raw
+            if not isinstance(data, dict) or data.get("type") == "server_shutdown":
                 return
-
-            asyncio.run(self._process_bridge_message(message_data))
-
-        except Exception as e:
-            self.logger.error(f"{self.log_prefix} 消息处理失败: {e}")
+            if client is not None:
+                # The main server resolves permissions before local dispatch or relay.
+                data["is_admin"] = await self._is_admin(data.get("sender_id"))
+                if not self.ws_server or self.ws_server.server is not server:
+                    return
+                if data.get("event_sub_type") != "private" and not self._is_qq_broadcast_command(data):
+                    data["bridge_source"] = client.get("address", ["unknown"])[0]
+                    for peer in self.ws_server.get_clients():
+                        if peer["id"] != client["id"]:
+                            self.ws_server.send_message(peer, data)
+            await self._process_bridge_message(data)
+        except Exception:
+            self.logger.exception(f"{self.log_prefix} 消息处理失败")
 
     async def _process_bridge_message(self, message_data: Dict) -> None:
         """Reconstruct a ``BroadcastInfo`` from bridge data and dispatch it."""
@@ -292,6 +260,7 @@ class BridgeConnector(BasicConnector):
                 message=message_data.get("processed_message", []),
                 sender=message_data.get("sender", "System"),
                 sender_id=message_data.get("sender_id", None),
+                receiver=message_data.get("receiver"),
                 _source=source,
                 source_id=message_data.get("source_id", ""),
                 raw=message_data.get("raw", message_data),
@@ -305,8 +274,7 @@ class BridgeConnector(BasicConnector):
                 target=target,
             )
 
-            if self.parser is not None:
-                await self.parser.system_manager.broadcast_command(processed_info)
+            await self.connector_manager.system_manager.broadcast_command(processed_info)
 
         except Exception as e:
             self.logger.error(
@@ -342,42 +310,30 @@ class BridgeConnector(BasicConnector):
         }
 
         if self.is_main_server:
-            # Server mode: broadcast to all connected clients
-            if self.ws_server and self.ws_server.is_running():
-                count = self.ws_server.broadcast(message_data)
-                self.logger.debug(f"{self.log_prefix} 广播消息给 {count} 个客户端")
-        else:
-            # Client mode: send to the server
-            if self.ws_client and self.ws_client.is_connected():
-                if self.ws_client.send(message_data):
-                    self.logger.debug(f"{self.log_prefix} 发送消息到服务器")
-                else:
-                    self.logger.warning(f"{self.log_prefix} 发送消息失败")
+            if not self.ws_server or not self.ws_server.is_running():
+                raise ConnectorSendError("桥接服务器未运行")
+            if self.ws_server.get_client_count() and not self.ws_server.broadcast(message_data):
+                raise ConnectorSendError("桥接广播失败")
+        elif not self.ws_client or not self.ws_client.send(message_data):
+            raise ConnectorSendError("未能发送到桥接主服")
 
     async def disconnect(self) -> None:
-        """Disconnect the bridge (server or client)."""
-        try:
-            self.enable = False
-
-            if self.is_main_server:
-                if self.ws_server and self.ws_server.is_running():
-                    self.ws_server.stop()
-            else:
-                if self.ws_client:
-                    self.ws_client.disconnect()
-
-            self.logger.info(f"{self.log_prefix} 已断开 ~")
-        except Exception as e:
-            self.logger.warning(f"{self.log_prefix} 断开连接时出错: {e}")
+        """Stop this session without changing the configured enable flag."""
+        if self._retry is not None:
+            self._retry.cancel()
+            self._retry = None
+        self._loop = None
+        client, self.ws_client = self.ws_client, None
+        server, self.ws_server = self.ws_server, None
+        if client:
+            await asyncio.to_thread(client.disconnect)
+        if server and server.is_running():
+            await asyncio.to_thread(server.stop)
+        self.logger.info(f"{self.log_prefix} 已断开 ~")
 
     async def on_message(self, raw: Any) -> None:
-        """Handle an incoming raw message via the parser."""
-        if not self.enable:
-            return None
-
-        if self.parser is not None:
-            return await self.parser.parse(raw)
-        return None
+        """Inject a decoded bridge envelope or JSON message."""
+        await self._dispatch(raw)
 
     async def _is_admin(self, sender_id) -> bool:
         """Return whether *sender_id* is an admin."""

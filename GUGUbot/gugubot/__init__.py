@@ -107,15 +107,13 @@ async def on_load(server: PluginServerInterface, _) -> None:
     ]
 
     if is_main_server:
-        connectors.append(QQWebSocketConnector(server, gugubot_config))
+        qq_connector = QQWebSocketConnector(server, gugubot_config)
+        connectors.append(qq_connector)
         # QQ 官方机器人连接器（enable=false 或未配置凭证时 connect() 直接跳过）
         # 与 OneBot 同约定：仅主服注册。多服共享同一组凭证会建立多个网关
         # 会话并以 shard [0, 1] 重复接收同一批事件，造成重复广播/重复命令；
         # 且 BoundSystem 只在主服创建，子服无法处理绑定命令
         connectors.append(OpenQQBotConnector(server, gugubot_config))
-
-    for connector in connectors:
-        await connector_manager.register_connector(connector)
 
     # 初始化风格管理器
     style_manager = StyleManager(server, gugubot_config)
@@ -173,7 +171,8 @@ async def on_load(server: PluginServerInterface, _) -> None:
         inactive_check_system.set_bound_system(bound_system)
         inactive_check_system.set_whitelist_system(whitelist_system)
         inactive_check_system.set_active_whitelist_system(active_whitelist_system)
-
+        unbound_check_system.set_qq_connector(qq_connector)
+        inactive_check_system.set_qq_connector(qq_connector)
 
         systems.insert(0, general_help_system)
         systems.insert(1, ban_word_system)
@@ -202,12 +201,13 @@ async def on_load(server: PluginServerInterface, _) -> None:
 
     connector_manager.register_system_manager(system_manager)
 
-    # 为未绑定检查系统设置 QQ 连接器（仅在主服务器）
-    if is_main_server:
-        qq_connector = connector_manager.get_connector("QQ")
-        if qq_connector:
-            unbound_check_system.set_qq_connector(qq_connector)
-            inactive_check_system.set_qq_connector(qq_connector)
+    # 等系统和解析器就绪后再接入网络，避免启动时丢失首批消息。
+    try:
+        for connector in connectors:
+            await connector_manager.register_connector(connector)
+    except Exception:
+        await on_unload(server)
+        raise
 
     # 检查插件版本
     server.schedule_task(check_plugin_version(server))
